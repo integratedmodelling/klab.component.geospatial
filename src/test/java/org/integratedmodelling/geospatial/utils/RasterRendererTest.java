@@ -20,7 +20,7 @@ import org.integratedmodelling.klab.api.scope.ContextScope;
 
 class RasterRendererTest {
   @Test void exporterUsesObservationRampAndDisposesCoverage() throws Exception {
-    var observation = observation("colors", List.of("black", "white"));
+    var observation = observation("palette", "heat", "override", true);
     var scanner = mock(Storage.DoubleScanner.class);
     var scope = mock(ContextScope.class);
     var coverage = mock(GridCoverage2D.class);
