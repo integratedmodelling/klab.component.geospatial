@@ -4,7 +4,7 @@
 [![Java Version](https://img.shields.io/badge/Java-21-orange)](https://openjdk.java.net/projects/jdk/21/)
 [![Maven Central](https://img.shields.io/badge/Maven-1.0--SNAPSHOT-green)](https://search.maven.org/)
 
-A k.LAB plugin component that provides adapters supporting geospatial data sources and protocols, including WCS, WFS, STAC and others, along with many geospatial algorithms.
+A k.LAB component for geospatial data and algorithms. Its WCS and STAC adapters contain data encoders. The WFS adapter is a scaffold in this version and its encoder produces no data.
 
 The plugin adds the functionalities of the Horton Machine to k.LAB in the form of spatial contextualizers.
 
@@ -12,8 +12,7 @@ The plugin adds the functionalities of the Horton Machine to k.LAB in the form o
 
 ## Installation
 
-This component is part of the k.LAB services ecosystem. It is available on Maven Central and should be
-installed into a k.LAB Resources service using the import schema for Maven components.
+This component is part of the k.LAB services ecosystem. Install it on a Resources service using the Maven component import schema and a repository that hosts the matching snapshot.
 
 ```xml
 <dependency>
@@ -58,7 +57,7 @@ Website: [integratedmodelling.org](http://www.integratedmodelling.org)
 
 ## Repository
 
-- **Source Code**: [GitHub Repository](https://github.com/integratedmodelling/klab.component.generators)
+- **Source Code**: [GitHub Repository](https://github.com/integratedmodelling/klab.component.geospatial)
 - **Issue Tracking**: Use GitHub Issues for bug reports and feature requests
 
 ## Support
