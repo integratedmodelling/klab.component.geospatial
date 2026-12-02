@@ -16,11 +16,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.atomic.AtomicInteger;
-import org.geotools.coverage.grid.GridCoverage2D;
-import org.hortonmachine.gears.io.rasterreader.OmsRasterReader;
-import org.hortonmachine.gears.io.rasterwriter.OmsRasterWriter;
-import org.hortonmachine.gears.libs.modules.HMRaster;
-import org.hortonmachine.gears.utils.RegionMap;
 import org.integratedmodelling.common.knowledge.GeometryRepository;
 import org.integratedmodelling.common.logging.Logging;
 import org.integratedmodelling.geospatial.adapters.raster.RasterEncoder;
@@ -77,6 +72,8 @@ import org.integratedmodelling.klab.utilities.Utils;
           name = "wcsVersion",
           type = Artifact.Type.TEXT,
           description = "The WCS version to use when connecting to the resource"),
+      @Parameter(name = "coverageVersion", type = Artifact.Type.TEXT, optional = true,
+          description = "GetCoverage version override for endpoints that require mixed-version requests"),
       @Parameter(
           name = "transform",
           type = Artifact.Type.TEXT,
@@ -113,54 +110,38 @@ import org.integratedmodelling.klab.utilities.Utils;
 public class WCSAdapter {
 
   static Map<String, WCSServiceManager> services = new HashMap<>();
-  private final File adapterCacheDirectory;
-  private final Map<String, File> filenames = new HashMap<>();
+  private static final long CACHE_BYTES = 100L * 1024 * 1024;
+  private record Key(WCSServiceManager.WCSLayer layer, Version version, String geometry) {}
+  private static final class CachedFile {
+    final File file;
+    int references = 1;
+    CachedFile(File file) { this.file = file; }
+    synchronized CachedFile retain() { references++; return this; }
+    synchronized void release() {
+      if (--references == 0) Utils.Files.deleteQuietly(file);
+    }
+  }
+  private final com.google.common.cache.Cache<Key,CachedFile> files = CacheBuilder.newBuilder()
+      .maximumWeight(CACHE_BYTES)
+      .weigher((Weigher<Key,CachedFile>) (key, entry) -> Math.toIntExact(entry.file.length()))
+      .expireAfterAccess(java.time.Duration.ofHours(2))
+      .removalListener((com.google.common.cache.RemovalNotification<Key,CachedFile> entry) -> entry.getValue().release())
+      .build();
 
-  private long maxCachedMBytes = 100;
-  private final LoadingCache<
-          Triple<WCSServiceManager.WCSLayer, Geometry, RasterAdapter.Interpolation>, File>
-      fileCache;
-  private AtomicInteger cacheHits = new AtomicInteger();
-
-  public WCSAdapter() {
-    this.adapterCacheDirectory = Configuration.INSTANCE.getTemporaryDataPath();
-    // TODO read adapter properties (API to come) and reset maxCachedMBytes and cache dir if needed
-
-    this.fileCache =
-        CacheBuilder.newBuilder()
-            .maximumWeight(maxCachedMBytes)
-            .concurrencyLevel(1)
-            .weigher(
-                (Weigher<
-                        Triple<WCSServiceManager.WCSLayer, Geometry, RasterAdapter.Interpolation>,
-                        File>)
-                    (key, value) -> (int) (value.length() / 1048576L))
-            .removalListener(
-                notification -> {
-                  Utils.Files.deleteQuietly(notification.getValue());
-                })
-            .build(
-                new CacheLoader<>() {
-                  @Override
-                  public File load(
-                      Triple<WCSServiceManager.WCSLayer, Geometry, RasterAdapter.Interpolation> key)
-                      throws Exception {
-
-                    // forcing v1.0.0 for now, while I figure out the pain of WCS requests
-                    URL getCov =
-                        key.getFirst()
-                            .buildRetrieveUrl(
-                                Version.create("1.0.0"), key.getSecond(), key.getThird());
-
-                    File ret = null;
-                    try (InputStream input = getCov.openStream()) {
-                      ret = getAdjustedCoverage(input, key.getSecond());
-                    } catch (Throwable e) {
-                      throw new KlabIOException(e);
-                    }
-                    return ret;
-                  }
-                });
+  private CachedFile coverage(WCSServiceManager.WCSLayer layer, Version version, Geometry geometry) {
+    var key = new Key(layer, version, geometry.encode());
+    synchronized (files) {
+      var existing = files.getIfPresent(key);
+      if (existing != null) return existing.retain();
+    }
+    var url = layer.buildRetrieveUrl(version, geometry, null);
+    try (var input = layer.openCoverage(url)) {
+      var result = new CachedFile(getAdjustedCoverage(input, geometry));
+      if (result.file.length() <= CACHE_BYTES) {
+        synchronized (files) { files.put(key, result.retain()); }
+      }
+      return result;
+    } catch (java.io.IOException failure) { throw new KlabIOException(failure); }
   }
 
   /**
@@ -208,7 +189,16 @@ public class WCSAdapter {
 
   @ResourceAdapter.BatchIngestor
   public List<Resource> importCatalog(URL serviceUrl, SessionScope scope) {
+    var service = getService(serviceUrl.toString(), Version.create("2.0.1"), scope);
+    if (service.hasErrors()) service = getService(serviceUrl.toString(), Version.create("1.0.0"), scope);
+    if (service.hasErrors()) throw new KlabIOException("Cannot discover WCS at " + serviceUrl.getHost());
     var ret = new ArrayList<Resource>();
+    for (var layer : service.getLayers()) {
+      ret.add(Resource.builder(Urn.UNDEFINED_URN).withAdapterType("wcs").withType(Artifact.Type.NUMBER)
+          .withLocalName(layer.getName()).withResourceVersion(Version.create("1.0.0")).withGeometry(layer.getGeometry())
+          .withParameter("serviceUrl", serviceUrl.toString()).withParameter("wcsVersion", service.getServiceVersion().toString())
+          .withParameter("wcsIdentifier", layer.getName()).build());
+    }
     return ret;
   }
 
@@ -227,29 +217,18 @@ public class WCSAdapter {
             Version.create(resource.getParameters().get("wcsVersion", String.class)), scope);
     var layer = service.getLayer(resource.getParameters().get("wcsIdentifier", String.class));
 
-    if (layer != null) {
-      var parameters = Utils.Resources.overrideParameters(resource, urn);
-      var coverage = getCoverage(layer, service, observable, parameters, geometry);
-      if (coverage == null) {
-        scope.error(
-            "Cannot build coverage for WCS layer "
-                + resource.getParameters().get("wcsIdentifier", String.class));
-      } else {
-        try {
-          RasterEncoder.INSTANCE.encodeFromCoverage(
-              resource, parameters, coverage, geometry, builder, scope);
-        } catch (Throwable e) {
-          scope.error(
-              "WCS encoding failed with exception: " + e.getMessage(),
-              e,
-              Notification.Outcome.Failure);
-        }
-      }
-    } else {
-      scope.error(
-          "Problems accessing WCS layer "
-              + resource.getParameters().get("wcsIdentifier", String.class));
-    }
+    if (layer == null) throw new KlabIOException("Cannot access WCS layer " + resource.getParameters().get("wcsIdentifier"));
+    var overrides = Parameters.<String>create(urn.getParameters());
+    var configured = resource.getParameters().get("coverageVersion", String.class);
+    var transfer = configured == null ? service.getServiceVersion() : Version.create(configured);
+    var cached = coverage(layer, transfer, geometry);
+    try {
+      RasterEncoder.INSTANCE.withFileCoverage(cached.file, image -> {
+        RasterEncoder.INSTANCE.encodeFromCoverage(resource, overrides, image, geometry, builder, scope,
+            band -> layer.getNodata(band).stream().mapToDouble(Double::doubleValue).toArray());
+        return null;
+      });
+    } finally { cached.release(); }
   }
 
   @ResourceAdapter.Validator(phase = ResourceAdapter.Validator.LifecyclePhase.LocalImport)
@@ -277,34 +256,6 @@ public class WCSAdapter {
     }
   }
 
-  private GridCoverage getCoverage(
-      WCSServiceManager.WCSLayer layer,
-      WCSServiceManager service,
-      Observable observable,
-      Parameters<String> parameters,
-      Geometry geometry) {
-
-    var interpolation = RasterAdapter.Interpolation.getDefaultForType(observable);
-    if (parameters.containsKey(RasterAdapter.INTERPOLATION_PARAM)) {
-      interpolation =
-          RasterAdapter.Interpolation.fromField(
-              parameters.get(RasterAdapter.INTERPOLATION_PARAM, String.class));
-    }
-    return RasterEncoder.INSTANCE.readCoverage(getCachedFile(layer, geometry, interpolation));
-  }
-
-  private File getCachedFile(
-      WCSServiceManager.WCSLayer layer,
-      Geometry geometry,
-      RasterAdapter.Interpolation interpolation) {
-    var key = layer.getIdentifier() + "__" + geometry.key();
-    try {
-      return fileCache.get(Triple.of(layer, geometry, interpolation));
-    } catch (ExecutionException e) {
-      // shouldn't happen
-      throw new KlabInternalErrorException(e);
-    }
-  }
 
   @ResourceAdapter.Validator(phase = ResourceAdapter.Validator.LifecyclePhase.PreContextualization)
   public Notification preContextualization(Resource resource, ContextScope scope) {
@@ -328,8 +279,7 @@ public class WCSAdapter {
 
   public static File getAdjustedCoverage(String url, Geometry geometry) {
     try (InputStream input = new URL(url).openStream()) {
-      URL getCov = new URL(url);
-      return getAdjustedCoverage(getCov.openStream(), geometry);
+      return getAdjustedCoverage(input, geometry);
     } catch (Throwable e) {
       throw new KlabIOException(e);
     }
@@ -337,96 +287,22 @@ public class WCSAdapter {
 
   public static File getAdjustedCoverage(InputStream input, Geometry geometry) {
 
+    java.nio.file.Path file = null;
     try {
-
-      var scale = GeometryRepository.INSTANCE.scale(geometry);
-
-      File coverageFile = File.createTempFile("geo", ".tiff");
-      Files.copy(input, coverageFile.toPath(), StandardCopyOption.REPLACE_EXISTING);
-      var space = scale.getSpace();
-      var crs = space.getProjection();
-      int cols = space.getShape().get(0).intValue();
-      int rows = space.getShape().get(1).intValue();
-      var extent = space.getEnvelope();
-
-      GridCoverage2D coverage = OmsRasterReader.readRaster(coverageFile.getAbsolutePath());
-      var envelope = coverage.getEnvelope();
-      var lowerCorner = envelope.getLowerCorner();
-      double[] westSouth = lowerCorner.getCoordinate();
-      var upperCorner = envelope.getUpperCorner();
-      double[] eastNorth = upperCorner.getCoordinate();
-
-      org.locationtech.jts.geom.Envelope requestedExtent =
-          new org.locationtech.jts.geom.Envelope(
-              extent.getMinX(), extent.getMaxX(), extent.getMinY(), extent.getMaxY());
-      org.locationtech.jts.geom.Envelope receivedExtent =
-          new org.locationtech.jts.geom.Envelope(
-              westSouth[0], eastNorth[0], westSouth[1], eastNorth[1]);
-
-      double receivedArea = receivedExtent.getArea();
-      double requestedArea = requestedExtent.getArea();
-      double diff = Math.abs(requestedArea - receivedArea);
-      if (diff > 0.01 && crs instanceof ProjectionImpl projection) {
-        // need to pad
-        var raster = HMRaster.fromGridCoverage(coverage);
-        var region = RegionMap.fromEnvelopeAndGrid(requestedExtent, cols, rows);
-        var paddedRaster =
-            new HMRaster.HMRasterWritableBuilder()
-                .setName("padded")
-                .setRegion(region)
-                .setCrs(projection.getCRS())
-                .setNoValue(raster.getNovalue())
-                .build();
-        paddedRaster.mapRaster(null, raster, null);
-        coverage = paddedRaster.buildCoverage();
-        OmsRasterWriter.writeRaster(coverageFile.getAbsolutePath(), coverage);
-      }
-
-      coverageFile.deleteOnExit();
-
-      return coverageFile;
-
-    } catch (Throwable e) {
-      throw new KlabIOException(e);
+      var stream = new java.io.PushbackInputStream(input, 4);
+      byte[] magic = stream.readNBytes(4);
+      boolean little = magic.length == 4 && magic[0] == 'I' && magic[1] == 'I' && (magic[2] == 42 || magic[2] == 43) && magic[3] == 0;
+      boolean big = magic.length == 4 && magic[0] == 'M' && magic[1] == 'M' && magic[2] == 0 && (magic[3] == 42 || magic[3] == 43);
+      if (!little && !big) throw new java.io.IOException("WCS GetCoverage did not return a TIFF");
+      stream.unread(magic);
+      file = Files.createTempFile("klab-wcs-", ".tiff");
+      Files.copy(stream, file, StandardCopyOption.REPLACE_EXISTING);
+      file.toFile().deleteOnExit();
+      return file.toFile();
+    } catch (java.io.IOException failure) {
+      if (file != null) try { Files.deleteIfExists(file); } catch (java.io.IOException cleanup) { failure.addSuppressed(cleanup); }
+      throw new KlabIOException(failure);
     }
   }
 
-  public static void main(String[] args) {
-
-    String centralColombia =
-        "τ0(1){ttype=LOGICAL,period=[1609459200000 1640995200000],tscope=1.0,"
-            + "tunit=YEAR}S2(934,631){bbox=[-75.2281407807369 -72.67107290964314 3.5641500380320963 5"
-            + ".302943221927137],"
-            + "shape"
-            + "=00000000030000000100000005C0522AF2DBCA0987400C8361185B1480C052CE99DBCA0987400C8361185B1480C052CE99DBCA098740153636BF7AE340C0522AF2DBCA098740153636BF7AE340C0522AF2DBCA0987400C8361185B1480,proj=EPSG:4326}";
-
-    ServiceConfiguration.injectInstantiators();
-
-    // TODO check this strange behavior
-    //    var centralColombiaGeometry = GeometryRepository.INSTANCE.get(centralColombia,
-    // Geometry.class);
-    //    System.out.println(
-    //        Geometry.create(centralColombia).key()
-    //            + " >>>> "
-    //            + Geometry.create(centralColombia).key()
-    //            + " >>>> "
-    //            + centralColombiaGeometry.key());
-
-    var adapter = new WCSAdapter();
-    var service =
-        getService("https://integratedmodelling.org/geoserver/ows", Version.create("2.0.1"));
-    var layer = service.getLayer("im-data-global-geography__elevation-global-90m");
-
-    if (layer != null) {
-      var coverage =
-          adapter.getCoverage(
-              layer,
-              service,
-              Observable.number("elevation"),
-              Parameters.create(),
-              GeometryRepository.INSTANCE.get(centralColombia, Geometry.class));
-
-      System.out.println(coverage);
-    }
-  }
 }

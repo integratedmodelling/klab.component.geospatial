@@ -27,7 +27,7 @@
         <geotools.version>34.4</geotools.version>
         <jts.version>1.20.0</jts.version>
         <h2gis.version>1.5.0</h2gis.version>
-        <hortonmachine.version>0.11.3-SNAPSHOT</hortonmachine.version>
+        <hortonmachine.version>0.11.3</hortonmachine.version>
         <junit-version>5.13.4</junit-version>
         <mockito-version>5.18.0</mockito-version>
         <maven.surefire.version>3.5.3</maven.surefire.version>
@@ -84,8 +84,8 @@
                             <componentClass>org.integratedmodelling.geospatial.GeospatialPlugin</componentClass>
                             <componentVersion>1.0-SNAPSHOT</componentVersion>
                             <hostRuntimeArtifacts>
-                                org.integratedmodelling:klab.service.runtime.server:1.0.0-SNAPSHOT,
-                                org.integratedmodelling:klab.service.resources.server:1.0.0-SNAPSHOT
+                                org.integratedmodelling:klab.services.runtime.server:${klab.version},
+                                org.integratedmodelling:klab.services.resources.server:${klab.version}
                             </hostRuntimeArtifacts>
                         </configuration>
                     </execution>
@@ -147,9 +147,18 @@
             <version>${hortonmachine.version}</version>
         </dependency>
         <dependency>
+            <groupId>org.hortonmachine</groupId>
+            <artifactId>hm-hmachine</artifactId>
+            <version>${hortonmachine.version}</version>
+        </dependency>
+        <dependency>
             <groupId>com.konghq</groupId>
             <artifactId>unirest-java</artifactId>
             <version>3.14.5</version>
+        </dependency>
+        <dependency>
+            <groupId>org.geotools</groupId>
+            <artifactId>gt-wfs-ng</artifactId>
         </dependency>
         <!-- https://mvnrepository.com/artifact/com.github.javadev/underscore -->
         <!-- Source: https://mvnrepository.com/artifact/com.github.javadev/underscore -->

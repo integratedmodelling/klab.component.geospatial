@@ -5,9 +5,9 @@ import static org.mockito.Mockito.*;
 
 import java.util.ArrayList;
 import java.util.List;
-import kong.unirest.GetRequest;
-import kong.unirest.HttpResponse;
-import kong.unirest.Unirest;
+import java.net.InetSocketAddress;
+import java.util.concurrent.atomic.AtomicInteger;
+import com.sun.net.httpserver.HttpServer;
 import org.integratedmodelling.geospatial.adapters.wcs.WCSServiceManager;
 import org.integratedmodelling.klab.api.data.Version;
 import org.integratedmodelling.klab.api.identities.UserIdentity;
@@ -16,19 +16,20 @@ import org.junit.jupiter.api.Test;
 
 class WcsAuthenticationTest {
   @Test void publicServiceWithoutCallerReachesHttpWithoutOpeningTheCredentialVault() throws Exception {
-    // Initialize Unirest before replacing its static request factory.
-    Class.forName(WCSServiceManager.class.getName());
-    var request = mock(GetRequest.class);
-    @SuppressWarnings("unchecked") HttpResponse<String> response = mock(HttpResponse.class);
-    when(request.asString()).thenReturn(response);
-    when(response.getStatus()).thenReturn(503);
-    when(response.getStatusText()).thenReturn("Fixture service unavailable");
-    try (var http = mockStatic(Unirest.class)) {
-      http.when(() -> Unirest.get(anyString())).thenReturn(request);
-      var manager = assertDoesNotThrow(() -> new WCSServiceManager(
-          "https://public.example.test/wcs", Version.create("2.0.1")));
-      verify(request).asString();
-      assertTrue(manager.hasErrors(), "The fixture HTTP error must be recorded, not an authentication failure");
+    var requests = new AtomicInteger();
+    var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+    server.createContext("/wcs", exchange -> {
+      requests.incrementAndGet();
+      exchange.sendResponseHeaders(503, -1);
+      exchange.close();
+    });
+    server.start();
+    try {
+      var manager = new WCSServiceManager("http://127.0.0.1:" + server.getAddress().getPort() + "/wcs", Version.create("2.0.1"));
+      assertEquals(1, requests.get());
+      assertTrue(manager.hasErrors());
+    } finally {
+      server.stop(0);
     }
   }
 

@@ -1,0 +1,8 @@
+module	verb	description	units	bands	alignment	memory	neighborhood
+OmsRasterSummary	hm.raster.summary	Compute statistics over valid raster cells	input unit for location and spread	1	source grid	full snapshot	global reduction
+OmsRasterNormalizer	hm.raster.normalize	Normalize valid cells to a positive upper bound and preserve missing cells	dimensionless output	1	source grid	input and output grids	global range
+OmsContourExtractor	hm.raster.contours	Extract contour lines and their levels from a raster	levels in input unit	1	source CRS	input grid and output lines	whole-grid contour topology
+OmsBuffer	hm.vector.buffer	Buffer features by a distance in metres in a projected working CRS	metres	n/a	projected working CRS	input and output features	per feature
+OmsPitfiller	hm.raster.pitfill	Fill depressions in a complete elevation grid	input elevation unit	1	source grid	whole DEM and routing workspace	whole drainage basin
+OmsFlowDirections	hm.raster.flowdirections	Compute D8 flow codes from a pit-filled elevation	dimensionless direction code	1	pit-filled grid	whole DEM and direction grid	flat routing needs the whole basin
+OmsSlope	hm.raster.slope	Compute rise/run from pit-filled elevation and aligned D8 flow directions	dimensionless rise/run after vertical to horizontal unit conversion	1 per input	identical projected grids	two inputs and output grid	D8 neighbour on the same grid

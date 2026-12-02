@@ -13,17 +13,14 @@
  */
 package org.integratedmodelling.geospatial.adapters.raster;
 
-import groovy.lang.Binding;
 import groovy.lang.GroovyShell;
 import groovy.lang.Script;
-import java.awt.image.RenderedImage;
+import org.integratedmodelling.geospatial.utils.RasterSamples;
 import java.io.File;
 import java.io.IOException;
 import java.util.*;
 
 import org.eclipse.imagen.*;
-import org.eclipse.imagen.iterator.RandomIter;
-import org.eclipse.imagen.iterator.RandomIterFactory;
 import org.geotools.api.coverage.grid.GridCoverage;
 import org.geotools.api.referencing.crs.CoordinateReferenceSystem;
 import org.geotools.coverage.grid.GeneralGridEnvelope;
@@ -36,7 +33,6 @@ import org.geotools.coverage.processing.Operations;
 import org.geotools.gce.geotiff.GeoTiffFormat;
 import org.geotools.geometry.jts.ReferencedEnvelope;
 import org.geotools.util.factory.Hints;
-import org.integratedmodelling.common.knowledge.GeometryRepository;
 import org.integratedmodelling.geospatial.adapters.RasterAdapter;
 import org.integratedmodelling.klab.api.collections.Parameters;
 import org.integratedmodelling.klab.api.configuration.Configuration;
@@ -48,7 +44,6 @@ import org.integratedmodelling.klab.api.geometry.Geometry;
 import org.integratedmodelling.klab.api.knowledge.Resource;
 import org.integratedmodelling.klab.api.knowledge.observation.scale.Scale;
 import org.integratedmodelling.klab.api.scope.ContextScope;
-import org.integratedmodelling.klab.api.services.runtime.Notification;
 import org.integratedmodelling.klab.common.data.ExportFileCache;
 import org.integratedmodelling.klab.runtime.scale.space.EnvelopeImpl;
 import org.integratedmodelling.klab.runtime.scale.space.ProjectionImpl;
@@ -80,15 +75,7 @@ public enum RasterEncoder {
   }
 
   /**
-   * Take a Geotools coverage and do the rest. Separated so other adapters with raster result (WCS,
-   * STAC, OpenEO) can use it as is. Assumes that the fill curve is XY.
-   *
-   * @param resource
-   * @param urnParameters
-   * @param coverage
-   * @param geometry
-   * @param filler
-   * @param scope only for notifications
+   * Sample at the coordinates of the supplied writable partition, in its traversal order.
    */
   public void encodeFromCoverage(
       Resource resource,
@@ -98,205 +85,97 @@ public enum RasterEncoder {
       Storage.DoubleScanner filler,
       ContextScope scope) {
 
-    /*
-     * Set the data from the transformed coverage
-     */
-    RenderedImage image = coverage.getRenderedImage();
-    RandomIter iterator = RandomIterFactory.create(image, null);
-    var scale = GeometryRepository.INSTANCE.scale(geometry);
-    int band = 0;
-    if (urnParameters.containsKey(RasterAdapter.BAND_PARAM)) {
-      band = urnParameters.get(RasterAdapter.BAND_PARAM, Integer.class);
-    } else {
-      resource.getParameters().get(RasterAdapter.BAND_PARAM, 0);
-    }
-    int nBands = coverage.getNumSampleDimensions();
-    Set<Double> nodata = getNodata(resource, coverage, band);
-    GroovyShell shell = null;
-    Binding binding = null;
-    Script transformation = null;
+    encodeFromCoverage(resource, urnParameters, coverage, geometry, filler, scope, null);
+  }
 
-    if (resource.getParameters().get(RasterAdapter.TRANSFORM_PARAM) != null
-        && !resource
-            .getParameters()
-            .get(RasterAdapter.TRANSFORM_PARAM)
-            .toString()
-            .trim()
-            .isEmpty()) {
-      binding = new Binding();
-      shell = new GroovyShell(binding);
-      transformation =
-          shell.parse(resource.getParameters().get(RasterAdapter.TRANSFORM_PARAM).toString());
-    }
-
-    BandMixing.Operation bandMixer = null;
-    if (resource.getParameters().contains(RasterAdapter.BANDMIXER_PARAM)) {
-      try {
-        bandMixer =
-            BandMixing.Operation.valueOf(
-                resource.getParameters().get(RasterAdapter.BANDMIXER_PARAM, String.class));
-      } catch (IllegalArgumentException e) {
-        scope.error(
-            Notification.error(
-                "Unsupported band mixing operation "
-                    + resource.getParameters().get(RasterAdapter.BANDMIXER_PARAM, String.class)));
+  public void encodeFromCoverage(Resource resource, Parameters<String> urnParameters, GridCoverage coverage,
+      Geometry geometry, Storage.DoubleScanner filler, ContextScope scope,
+      java.util.function.IntFunction<double[]> advertisedNoData) {
+    var options = parameters(resource, urnParameters);
+    var transform = transformation(options);
+    try (var samples = samples(coverage, geometry, options, advertisedNoData)) {
+      var coordinates = new long[2];
+      while (filler.hasNext()) {
+        filler.spatialCoordinates(coordinates);
+        filler.add(apply(transform, samples.value(coordinates[0], coordinates[1])));
       }
     }
+  }
 
-    var xy = scale.getSpace().getShape();
-    var xx = xy.get(0);
-    var yy = xy.get(1);
-    //    var filler = builder.scanner(Storage.DoubleScanner.class);
+  /** One target partition accumulates chronologically ordered assets; missing values never cover valid samples. */
+  public static final class Mosaic {
+    private final Geometry geometry;
+    private final int width, height;
+    private final double[] values;
 
-    for (int x = 0; x < xx; x++) {
-      for (int y = 0; y < yy; y++) {
+    public Mosaic(Geometry geometry) {
+      this.geometry = geometry;
+      var shape = geometry.dimension(Geometry.Dimension.Type.SPACE).getShape();
+      width = Math.toIntExact(shape.get(0));
+      height = Math.toIntExact(shape.get(1));
+      long cells = Math.multiplyExact((long) width, height);
+      if (cells > Long.getLong("klab.hm.maxRasterCells", 16L * 1024 * 1024))
+        throw new IllegalArgumentException("STAC mosaic exceeds the target partition cell budget");
+      values = new double[Math.toIntExact(cells)];
+      Arrays.fill(values, Double.NaN);
+    }
 
-        double value =
-            bandMixer == null
-                ? getCellValue(iterator, x, y, band)
-                : getCellMixerValue(iterator, x, y, bandMixer, nBands);
-
-        // this is cheeky but will catch most of the nodata and
-        // none of the good data
-        // FIXME see if this is really necessary
-        if (value < -1.0E35 || value > 1.0E35) {
-          value = Double.NaN;
-        }
-
-        for (double nd : nodata) {
-          if (Utils.Numbers.equal(value, nd)) {
-            value = Double.NaN;
-            break;
+    public void add(GridCoverage source, Resource resource, Parameters<String> overrides,
+        java.util.function.IntFunction<double[]> advertisedNoData) {
+      var options = parameters(resource, overrides);
+      try (var samples = INSTANCE.samples(source, geometry, options, advertisedNoData)) {
+        for (int y = 0; y < height; y++) {
+          for (int x = 0; x < width; x++) {
+            double sample = samples.value(x, y);
+            if (!Double.isNaN(sample)) values[y * width + x] = sample;
           }
         }
+      }
+    }
 
-        if (transformation != null && Utils.Data.isData(value)) {
-          binding.setVariable("self", value);
-          Object o = transformation.run();
-          if (o instanceof Number) {
-            value = ((Number) o).doubleValue();
-          } else {
-            value = Double.NaN;
-          }
-        }
-
-        filler.add(value);
+    public void write(Resource resource, Parameters<String> overrides, Storage.DoubleScanner output) {
+      var transform = transformation(parameters(resource, overrides));
+      var xy = new long[2];
+      while (output.hasNext()) {
+        output.spatialCoordinates(xy);
+        output.add(apply(transform, values[Math.toIntExact(xy[1] * width + xy[0])]));
       }
     }
   }
 
-  private double getCellValue(RandomIter iterator, long x, long y, int band) {
-    return iterator.getSampleDouble((int) x, (int) y, band);
+  private RasterSamples samples(GridCoverage source, Geometry geometry, Parameters<String> options,
+      java.util.function.IntFunction<double[]> advertisedNoData) {
+    String operation = options.get(RasterAdapter.BANDMIXER_PARAM, String.class);
+    var mixer = operation == null ? null : BandMixing.Operation.valueOf(operation.trim().toUpperCase(Locale.ROOT));
+    return new RasterSamples(source, geometry, options.get(RasterAdapter.BAND_PARAM, 0), mixer,
+        options.get(RasterAdapter.NODATA_PARAM, Double.class), getInterpolation(options), advertisedNoData);
   }
 
-  private double getCellMixerValue(
-      RandomIter iterator, long x, long y, BandMixing.Operation operation, int nBands) {
-    return switch (operation) {
-      case MAX_VALUE -> getMaxCellValue(iterator, x, y, nBands);
-      case MIN_VALUE -> getMinCellValue(iterator, x, y, nBands);
-      case AVG_VALUE -> getAvgCellValue(iterator, x, y, nBands);
-      case SUM_VALUE -> getSumCellValue(iterator, x, y, nBands);
-      case BAND_MAX_VALUE -> getBandOfMaxValue(iterator, x, y, nBands);
-      case BAND_MIN_VALUE -> getBandOfMinValue(iterator, x, y, nBands);
-      default -> Double.NaN;
-    };
+  private static Script transformation(Parameters<String> options) {
+    String expression = options.get(RasterAdapter.TRANSFORM_PARAM, String.class);
+    return expression == null || expression.isBlank() ? null : new GroovyShell().parse(expression);
   }
 
-  private double getBandOfMaxValue(RandomIter iterator, long x, long y, int nBands) {
-    double value = Double.NaN;
-    double maxValue = Double.MIN_VALUE;
-    for (int i = 0; i < nBands; i++) {
-      double currentValue = iterator.getSampleDouble((int) x, (int) y, i);
-      if (currentValue == Double.NaN) {
-        continue;
-      }
-      if (currentValue > maxValue) {
-        maxValue = currentValue;
-        value = i;
-      }
-    }
-    return value;
+  private static double apply(Script transform, double value) {
+    if (transform == null || Double.isNaN(value)) return value;
+    transform.setProperty("self", value);
+    return transform.run() instanceof Number number ? number.doubleValue() : Double.NaN;
   }
 
-  private double getBandOfMinValue(RandomIter iterator, long x, long y, int nBands) {
-    double value = Double.NaN;
-    double minValue = Double.MAX_VALUE;
-    for (int i = 0; i < nBands; i++) {
-      double currentValue = iterator.getSampleDouble((int) x, (int) y, i);
-      if (currentValue == Double.NaN) {
-        continue;
-      }
-      if (currentValue < minValue) {
-        minValue = currentValue;
-        value = i;
-      }
+  /** URN parameters take precedence, including when a legacy spelling uses different case. */
+  public static Parameters<String> parameters(Resource resource, Parameters<String> overrides) {
+    var values = new TreeMap<String, Object>(String.CASE_INSENSITIVE_ORDER);
+    if (resource.getMetadata() != null && resource.getMetadata().containsKey(RasterAdapter.INTERPOLATION_PARAM)) {
+      values.put(RasterAdapter.INTERPOLATION_PARAM, resource.getMetadata().get(RasterAdapter.INTERPOLATION_PARAM));
     }
-    return value;
-  }
-
-  private double getMaxCellValue(RandomIter iterator, long x, long y, int nBands) {
-    double maxValue = Double.MIN_VALUE;
-    for (int i = 0; i < nBands; i++) {
-      double currentValue = iterator.getSampleDouble((int) x, (int) y, i);
-      if (currentValue == Double.NaN) {
-        continue;
-      }
-      if (currentValue > maxValue) {
-        maxValue = currentValue;
-      }
+    values.putAll(resource.getParameters());
+    if (overrides != null) values.putAll(overrides);
+    var result = Parameters.<String>create();
+    for (String key : List.of(RasterAdapter.NODATA_PARAM, RasterAdapter.BAND_PARAM,
+        RasterAdapter.BANDMIXER_PARAM, RasterAdapter.TRANSFORM_PARAM, RasterAdapter.INTERPOLATION_PARAM)) {
+      if (values.containsKey(key)) result.put(key, values.get(key));
     }
-    return maxValue == Double.MIN_VALUE ? Double.NaN : maxValue;
-  }
-
-  private double getMinCellValue(RandomIter iterator, long x, long y, int nBands) {
-    double minValue = Double.MAX_VALUE;
-    for (int i = 0; i < nBands; i++) {
-      double currentValue = iterator.getSampleDouble((int) x, (int) y, i);
-      if (currentValue == Double.NaN) {
-        continue;
-      }
-      if (currentValue < minValue) {
-        minValue = currentValue;
-      }
-    }
-    return minValue == Double.MAX_VALUE ? Double.NaN : minValue;
-  }
-
-  private double getAvgCellValue(RandomIter iterator, long x, long y, int nBands) {
-    int validBands = 0;
-    double sum = 0.0;
-    for (int i = 0; i < nBands; i++) {
-      double currentValue = iterator.getSampleDouble((int) x, (int) y, i);
-      if (Double.isNaN(currentValue)) {
-        continue;
-      }
-      sum += currentValue;
-      validBands++;
-    }
-    if (validBands == 0) {
-      return Double.NaN;
-    }
-    return sum / validBands;
-  }
-
-  private double getSumCellValue(RandomIter iterator, long x, long y, int nBands) {
-    double sum = 0.0;
-    for (int i = 0; i < nBands; i++) {
-      double currentValue = iterator.getSampleDouble((int) x, (int) y, i);
-      if (Double.isNaN(currentValue)) {
-        continue;
-      }
-      sum += currentValue;
-    }
-    return sum;
-  }
-
-  private Set<Double> getNodata(Resource resource, GridCoverage coverage, int band) {
-    Set<Double> ret = new HashSet<>();
-    if (resource.getParameters().contains("nodata")) {
-      ret.add(resource.getParameters().get("nodata", Double.class));
-    }
-    return ret;
+    return result;
   }
 
   private CoordinateReferenceSystem getCrs(Geometry geometry) {
@@ -305,28 +184,14 @@ public enum RasterEncoder {
     return ((ProjectionImpl) space.getProjection()).getCoordinateReferenceSystem();
   }
 
-  private Interpolation getInterpolation(Parameters<String> metadata) {
-
-    String method = metadata.get(RasterAdapter.INTERPOLATION_PARAM, String.class);
-    if (method != null) {
-      switch (method) {
-        case "bilinear" -> {
-          return new InterpolationBilinear();
-        }
-        case "nearest" -> {
-          return new InterpolationNearest();
-        }
-        case "bicubic" -> {
-          // TODO CHECK BITS
-          return new InterpolationBicubic(8);
-        }
-        case "bicubic2" -> {
-          // TODO CHECK BITS
-          return new InterpolationBicubic2(8);
-        }
-      }
-    }
-    return new InterpolationNearest();
+  private Interpolation getInterpolation(Parameters<String> options) {
+    var method = options.get(RasterAdapter.INTERPOLATION_PARAM, "nearest");
+    return Interpolation.getInstance(switch (RasterAdapter.Interpolation.fromField(method)) {
+      case NEAREST_NEIGHBOR -> Interpolation.INTERP_NEAREST;
+      case BILINEAR -> Interpolation.INTERP_BILINEAR;
+      case BICUBIC -> Interpolation.INTERP_BICUBIC;
+      case BICUBIC2 -> Interpolation.INTERP_BICUBIC_2;
+    });
   }
 
   private ReferencedEnvelope getEnvelope(Geometry geometry, CoordinateReferenceSystem crs) {
@@ -351,83 +216,69 @@ public enum RasterEncoder {
     return new GridGeometry2D(gridRange, envelope);
   }
 
-  /**
-   * Coverages with caching. We keep a configurable total of coverages in memory using the session
-   * cache, including their transformations indexed by geometry.
-   *
-   * @param resource
-   * @return a coverage for the untransformed data. Never null
-   */
+  /** Return a coverage resampled to the requested geometry for callers that require an image. */
   public GridCoverage getCoverage(Resource resource, Geometry geometry) {
-
-    GridCoverage coverage = getOriginalCoverage(resource);
-
-    // TODO if we have it in the cache for the principal file + space signature,
-    // return that
-
-    /*
-     * build the needed Geotools context and the interpolation method
-     */
+    var coverage = readCoverage(sourceFile(resource));
+    var interpolation = getInterpolation(parameters(resource, null));
     CoordinateReferenceSystem crs = getCrs(geometry);
     ReferencedEnvelope envelope = getEnvelope(geometry, crs);
     GridGeometry2D gridGeometry = getGridGeometry(geometry, envelope);
-    Interpolation interpolation = getInterpolation(resource.getMetadata());
-
-    /*
-     * subset first
-     */
-    GridCoverage transformedCoverage =
-        (GridCoverage) Operations.DEFAULT.resample(coverage, envelope, interpolation);
-
-    /*
-     * then resample
-     */
-    transformedCoverage =
-        (GridCoverage)
-            Operations.DEFAULT.resample(transformedCoverage, crs, gridGeometry, interpolation);
-
-    return transformedCoverage;
+    return (GridCoverage) Operations.DEFAULT.resample(coverage, crs, gridGeometry, interpolation);
   }
 
-  private GridCoverage getOriginalCoverage(Resource resource) {
-
-    File mainFile = null;
+  public File sourceFile(Resource resource) {
     for (var file : resource.getLocalFiles()) {
-      if (RasterAdapter.fileExtensions.contains(Utils.Files.getFileExtension(file))) {
-        if (file.exists() && file.canRead()) {
-          mainFile = file;
-          break;
-        }
-      }
+      if (RasterAdapter.fileExtensions.contains(Utils.Files.getFileExtension(file).toLowerCase(Locale.ROOT))
+          && file.isFile() && file.canRead()) return file;
     }
 
-    if (mainFile == null) {
-      throw new KlabResourceAccessException(
-          "raster resource " + resource.getUrn() + " cannot be accessed");
-    }
+    throw new KlabResourceAccessException("Cannot read raster resource " + resource.getUrn());
+  }
 
-    return readCoverage(mainFile);
+  public void encodeFile(Resource resource, Parameters<String> overrides, File file, Geometry geometry,
+      Storage.DoubleScanner scanner, ContextScope scope) {
+    withFileCoverage(file, coverage -> {
+      encodeFromCoverage(resource, overrides, coverage, geometry, scanner, scope);
+      return null;
+    });
+  }
+
+  public <T> T withFileCoverage(File file, java.util.function.Function<GridCoverage2D, T> operation) {
+    var reader = openReader(file);
+    try (java.io.Closeable owner = reader::dispose) {
+      var coverage = reader.read();
+      try { return operation.apply(coverage); } finally { dispose(coverage); }
+    } catch (IOException failure) {
+      throw new KlabIOException(failure);
+    }
+  }
+
+  public static void dispose(GridCoverage2D coverage) {
+    try {
+      if (coverage.getRenderedImage() instanceof PlanarImage image)
+        org.geotools.image.util.ImageUtilities.disposePlanarImageChain(image);
+    } finally { coverage.dispose(true); }
+  }
+
+  private GridCoverage2DReader openReader(File mainFile) {
+
+    var extension = Utils.Files.getFileExtension(mainFile).toLowerCase(Locale.ROOT);
+    AbstractGridFormat format = RasterAdapter.fileExtensions.contains(extension)
+        ? new GeoTiffFormat() : GridFormatFinder.findFormat(mainFile);
+    Hints hints = format instanceof GeoTiffFormat
+        ? new Hints(Hints.FORCE_LONGITUDE_FIRST_AXIS_ORDER, Boolean.TRUE) : new Hints();
+    GridCoverage2DReader reader = format.getReader(mainFile, hints);
+    if (reader == null) throw new KlabIOException("No coverage reader for " + mainFile);
+    return reader;
   }
 
   public GridCoverage readCoverage(File mainFile) {
-
-    GridCoverage2D ret = null;
-    AbstractGridFormat format = GridFormatFinder.findFormat(mainFile);
-    // this is a bit hackey but does make more geotiffs work
-    Hints hints = new Hints();
-    if (format instanceof GeoTiffFormat) {
-      hints = new Hints(Hints.FORCE_LONGITUDE_FIRST_AXIS_ORDER, Boolean.TRUE);
-    }
-    GridCoverage2DReader reader = format.getReader(mainFile, hints);
-    try {
-      ret = reader.read(null);
+    var reader = openReader(mainFile);
+    try (java.io.Closeable owner = reader::dispose) {
+      return reader.read();
     } catch (IOException e) {
       throw new KlabIOException(e);
     }
-
-    // TODO caching?
-
-    return ret;
   }
 
   //  public boolean exportCoverage(

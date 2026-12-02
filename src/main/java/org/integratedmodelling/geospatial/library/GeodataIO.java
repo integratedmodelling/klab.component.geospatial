@@ -9,8 +9,12 @@ import java.awt.image.BufferedImage;
 import java.awt.image.DataBuffer;
 import java.io.*;
 import java.nio.charset.Charset;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.util.Collection;
-import java.util.LinkedHashMap;
+import java.util.HashSet;
+import java.util.Set;
 import java.util.List;
 import java.util.Map;
 import javax.imageio.ImageIO;
@@ -82,28 +86,31 @@ public class GeodataIO {
           "GeoJSON export is only available for subject, agent, relationship, and event observations");
     }
 
-    var features = new LinkedHashMap<String, GeoJsonFeature>();
-    addFeature(features, asset, "asset", true);
-
-    if (asset instanceof Observation observation
-        && observation.getObservable().getSemantics().isCollective()) {
-      addRelatedFeatures(features, scope.getChildrenOf(observation), "child");
-    } else if (asset instanceof Cohort cohort) {
-      var memberLinks =
-          scope
-              .getDigitalTwin()
-              .getKnowledgeGraph()
-              .getLinks(
-                  cohort,
-                  GraphModel.Relationship.Direction.OUTGOING,
-                  scope,
-                  GraphModel.Relationship.HAS_MEMBER);
-      addRelatedFeatures(
-          features, memberLinks.stream().map(KnowledgeGraph.Link::target).toList(), "member");
-    }
-
     try {
-      return writeGeoJSON(features.values());
+      Path spool = Files.createTempFile("klab-features-", ".geojson");
+      try {
+        try (var stream = Files.newOutputStream(spool);
+             var json = GEOJSON_MAPPER.getFactory().createGenerator(stream)) {
+          var seen = new HashSet<String>();
+          json.writeStartObject();
+          json.writeStringField("type", "FeatureCollection");
+          json.writeArrayFieldStart("features");
+          addFeature(json, seen, asset, "asset", true);
+          if (asset instanceof Observation observation && observation.getObservable().getSemantics().isCollective()) {
+            for (var child : scope.getChildrenOf(observation)) addRelatedFeature(json, seen, child, "child");
+          } else if (asset instanceof Cohort cohort) {
+            var links = scope.getDigitalTwin().getKnowledgeGraph().getLinks(cohort,
+                GraphModel.Relationship.Direction.OUTGOING, scope, GraphModel.Relationship.HAS_MEMBER);
+            for (var link : links) addRelatedFeature(json, seen, link.target(), "member");
+          }
+          json.writeEndArray();
+          json.writeEndObject();
+        }
+        return Files.newInputStream(spool, StandardOpenOption.DELETE_ON_CLOSE);
+      } catch (Throwable failure) {
+        try { Files.deleteIfExists(spool); } catch (IOException cleanup) { failure.addSuppressed(cleanup); }
+        throw failure;
+      }
     } catch (IOException e) {
       scope.error(e);
       throw new KlabIOException(e);
@@ -117,46 +124,34 @@ public class GeodataIO {
             observation.getObservable().getSemantics().getType());
   }
 
-  private static void addRelatedFeatures(
-      Map<String, GeoJsonFeature> features,
-      Collection<? extends RuntimeAsset> relatedAssets,
-      String relationship) {
-    for (var related : relatedAssets) {
-      if (related instanceof Observation observation && isSubstantial(observation)) {
-        addFeature(features, observation, relationship, false);
-      }
-    }
+  private static void addRelatedFeature(JsonGenerator json, Set<String> seen, RuntimeAsset asset,
+      String relationship) throws IOException {
+    if (asset instanceof Observation observation && isSubstantial(observation))
+      addFeature(json, seen, observation, relationship, false);
   }
 
-  private static void addFeature(
-      Map<String, GeoJsonFeature> features,
-      RuntimeAsset asset,
-      String relationship,
-      boolean required) {
+  private static void addFeature(JsonGenerator json, Set<String> seen, RuntimeAsset asset,
+      String relationship, boolean required) throws IOException {
+    String key = asset.classify() + ":" + (asset.getId() == Observation.UNASSIGNED_ID
+        ? "transient:" + asset.getTransientId() : asset.getId());
+    if (seen.contains(key)) return;
     var geometry = geometry(asset);
     if (geometry == null || geometry.isEmpty()) {
-      if (required) {
-        throw new KlabIllegalArgumentException(
-            "GeoJSON export requires a spatial extent with a non-empty shape");
-      }
+      if (required) throw new KlabIllegalArgumentException("GeoJSON export requires a spatial extent with a non-empty shape");
       return;
     }
-    var key =
-        asset.classify()
-            + ":"
-            + (asset.getId() == Observation.UNASSIGNED_ID
-                ? "transient:" + asset.getTransientId()
-                : asset.getId());
-    features.putIfAbsent(key, new GeoJsonFeature(asset, geometry, relationship));
+    writeFeature(json, new GeoJsonFeature(asset, geometry, relationship));
+    seen.add(key);
   }
 
-  private static org.locationtech.jts.geom.Geometry geometry(RuntimeAsset asset) {
+  static org.locationtech.jts.geom.Geometry geometry(RuntimeAsset asset) {
     var sourceGeometry =
         switch (asset) {
           case Observation observation -> observation.getGeometry();
           case Cohort cohort -> cohort.getGeometry();
           default -> null;
         };
+    if (sourceGeometry == null) return null;
     var scale = GeometryRepository.INSTANCE.scale(sourceGeometry);
     if (scale == null
         || scale.getSpace() == null
@@ -167,20 +162,6 @@ public class GeodataIO {
     return Utils.Space.getStandardizedJTSShape(scale);
   }
 
-  private static InputStream writeGeoJSON(Collection<GeoJsonFeature> features) throws IOException {
-    var output = new ByteArrayOutputStream();
-    try (JsonGenerator json = GEOJSON_MAPPER.getFactory().createGenerator(output)) {
-      json.writeStartObject();
-      json.writeStringField("type", "FeatureCollection");
-      json.writeArrayFieldStart("features");
-      for (var feature : features) {
-        writeFeature(json, feature);
-      }
-      json.writeEndArray();
-      json.writeEndObject();
-    }
-    return new ByteArrayInputStream(output.toByteArray());
-  }
 
   private static void writeFeature(JsonGenerator json, GeoJsonFeature feature) throws IOException {
     var asset = feature.asset();
@@ -297,14 +278,7 @@ public class GeodataIO {
       description = "Export a numeric observation to a raw data GeoTiff")
   public InputStream exportGeotiffContinuous(
       Observation observation, Storage.DoubleScanner scanner, ContextScope scope) {
-    try {
-      var file = File.createTempFile("klab", ".tiff");
-      exportObservation(file, observation, scanner, "tiff", scope);
-      return new FileInputStream(file);
-    } catch (IOException e) {
-      scope.error(e);
-      throw new KlabIOException(e);
-    }
+    return geotiffStream(observation, scanner, null, scope);
   }
 
   @Exporter(
@@ -403,13 +377,21 @@ public class GeodataIO {
       description = "GeoTIFF full export") // TODO support this! add COG-optimized
   public InputStream exportGeotiffCategorical(
       Observation observation, Storage.KeyScanner scanner, DataKey dataKey, ContextScope scope) {
+    return geotiffStream(observation, scanner, dataKey == null ? scanner.key() : dataKey, scope);
+  }
+
+  private InputStream geotiffStream(Observation observation, Storage.Scanner scanner, DataKey key, ContextScope scope) {
     try {
-      var file = File.createTempFile("klab", ".tiff");
-      exportObservation(file, observation, scanner, "tiff", scope);
-      return new FileInputStream(file);
-    } catch (IOException e) {
-      scope.error(e);
-      throw new KlabIOException(e);
+      Path file = Files.createTempFile("klab-", ".tiff");
+      try {
+        writeTiff(file.toFile(), observation, scanner, key, "tiff", scope);
+        return Files.newInputStream(file, StandardOpenOption.DELETE_ON_CLOSE);
+      } catch (Throwable failure) {
+        try { Files.deleteIfExists(file); } catch (IOException cleanup) { failure.addSuppressed(cleanup); }
+        throw failure;
+      }
+    } catch (IOException failure) {
+      throw new KlabIOException(failure);
     }
   }
 
@@ -429,7 +411,7 @@ public class GeodataIO {
       Storage.KeyScanner scanner,
       String format,
       ContextScope scope) {
-    return null;
+    return writeTiff(file, observation, scanner, scanner.key(), format, scope);
   }
 
   public File exportObservation(
@@ -439,6 +421,12 @@ public class GeodataIO {
       String format,
       ContextScope scope) {
 
+    return writeTiff(file, observation, scanner, null, format, scope);
+  }
+
+  private File writeTiff(File file, Observation observation, Storage.Scanner scanner, DataKey key,
+      String format, ContextScope scope) {
+    if (!"tiff".equalsIgnoreCase(format)) return null;
     boolean addStyle = file.getName().endsWith(".zip");
     boolean samefolder =
         true; // TODO options.get(OPTION_DO_NOT_CREATE_INDIVIDUAL_FOLDERS, Boolean.FALSE);
@@ -452,57 +440,23 @@ public class GeodataIO {
       dir.getAbsoluteFile().getParentFile().mkdirs();
       out = new File(dir.getAbsoluteFile().getParentFile(), Utils.Files.getFileName(file));
     }
-    GridCoverage2D coverage = null;
-    DataKey dataKey = scope.getDigitalTwin().getStorageManager().getStorage(observation).getKey();
-    File outQml = Utils.Files.changeExtension(out, "qml");
-    if (dataKey != null) {
-      File outAux = Utils.Files.changeExtension(out, "tiff.aux.xml");
-      File outCpg = Utils.Files.changeExtension(out, "tiff.vat.cpg");
-      File outDbf = Utils.Files.changeExtension(out, "tiff.vat.dbf");
-      try {
-        // write categories aux xml TODO reintegrate
-        //        writeAuxXml(outAux, dataKey);
-
-        // write categories dbf
-        writeAuxDbf(outDbf, dataKey);
-        // TODO reintegrate
-        //                        Utils.Files.writeStringToFile(outCpg, "UTF-8");
-        //
-        //                        // write QGIS style
-        //                        writeQgisStyleCategories(outQml, state, locator);
-      } catch (Exception e1) {
-        // ignore, since the output still will be a valid tiff
-        // THIS SHOULD BE LOGGED THOUGH
-      }
-
-      int noValue = -2147483648; // Integer.MAX_VALUE;
-      // TODO reintegrate
-      //      coverage = Geotools.stateToIntCoverage(scanner, noValue, null);
-    } else {
-      // write QGIS style TODO reintegrate
-      //      try {
-      //        writeQgisStyleContinuous(outQml, observation, scanner);
-      //      } catch (Exception e) {
-      //        // ignore, since the output still will be a valid tiff
-      //        // THIS SHOULD BE LOGGED THOUGH
-      //      }
-
-      coverage =
-          Geotools.stateToCoverage(
-              observation, scanner, DataBuffer.TYPE_FLOAT, Float.NaN, scope, false);
-    }
-
+    var coverage = Geotools.stateToCoverage(observation, scanner, DataBuffer.TYPE_DOUBLE, Float.NaN, scope, false);
     if (format.equalsIgnoreCase("tiff")) {
       try {
-
         File rasterFile = Utils.Files.changeExtension(out, "tiff");
         GeoTiffWriter writer = new GeoTiffWriter(rasterFile);
-
-        writer.setMetadataValue(
-            Integer.toString(BaselineTIFFTagSet.TAG_SOFTWARE),
-            "k.LAB (www.integratedmodelling.org)");
-
-        writer.write(coverage, null);
+        try {
+          writer.setMetadataValue(Integer.toString(BaselineTIFFTagSet.TAG_SOFTWARE), "k.LAB (www.integratedmodelling.org)");
+          if (key != null) {
+            var labels = new java.util.LinkedHashMap<Integer,String>();
+            for (var entry : key.getAllValues()) labels.put(entry.getFirst(), entry.getSecond());
+            writer.setMetadataValue(Integer.toString(BaselineTIFFTagSet.TAG_IMAGE_DESCRIPTION),
+                GEOJSON_MAPPER.writeValueAsString(Map.of("categories", labels)));
+          }
+          writer.write(coverage, null);
+        } finally {
+          writer.dispose();
+        }
 
         if (dir != null && addStyle) {
           if (!doNotZip) {
@@ -521,7 +475,9 @@ public class GeodataIO {
         }
         return file;
       } catch (IOException e) {
-        return null;
+        throw new KlabIOException(e);
+      } finally {
+        coverage.dispose(true);
       }
     }
 

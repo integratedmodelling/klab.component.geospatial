@@ -26,8 +26,10 @@ import org.hortonmachine.gears.io.stac.HMStacManager;
 import org.hortonmachine.gears.libs.modules.HMRaster;
 import org.hortonmachine.gears.libs.monitor.LogProgressMonitor;
 import org.hortonmachine.gears.utils.RegionMap;
-import org.hortonmachine.gears.utils.crs.HMCrsRegistry;
-import org.hortonmachine.gears.utils.crs.HMCrsTransformer;
+import org.hortonmachine.gears.io.stac.assets.IHMStacAssetRasterHandler;
+import org.geotools.referencing.CRS;
+import org.geotools.referencing.crs.DefaultGeographicCRS;
+import org.integratedmodelling.geospatial.utils.Geotools;
 import org.integratedmodelling.klab.api.exceptions.KlabIllegalStateException;
 import org.integratedmodelling.klab.api.exceptions.KlabResourceAccessException;
 import org.integratedmodelling.klab.api.knowledge.observation.scale.space.Projection;
@@ -298,9 +300,14 @@ public class StacResource {
         throws Exception {
 
       LogProgressMonitor lpm = new LogProgressMonitor();
-      var manager = new HMStacManager(catalog.getUrl(), lpm);
-      manager.open();
+      try (var manager = new HMStacManager(catalog.getUrl(), lpm)) {
+        manager.open();
+        return readCoverage(manager, space, assetId, band, scope, lpm);
+      }
+    }
 
+    private GridCoverage readCoverage(HMStacManager manager, Space space, String assetId, Integer band,
+        Scope scope, LogProgressMonitor lpm) throws Exception {
       var collection = manager.getCollectionById(id);
 
       if (collection == null) {
@@ -315,17 +322,11 @@ public class StacResource {
             "Not in a raster grid context during STAC coverage retrieval");
       }
 
-      var envelope = space.getEnvelope();
-
-      double[] bbox = {
-        envelope.getMinX(), envelope.getMinY(), envelope.getMaxX(), envelope.getMaxY()
-      };
-      collection.setBboxFilter(bbox);
-      var start = time.getStart();
-      var end = time.getEnd();
-
-//      collection.setTimestampFilter(
-//          new Date(start.getMilliseconds()), new Date(end.getMilliseconds())); --> STAC 1.1.x doesn't support temporal filtering so do that later
+      var request = Geotools.checkEnvelope(space.getEnvelope());
+      var geographic = request.transform(DefaultGeographicCRS.WGS84, true);
+      int cols = Math.toIntExact(grid.getXCells()), rows = Math.toIntExact(grid.getYCells());
+      collection.setBboxFilter(new double[]{
+          geographic.getMinX(), geographic.getMinY(), geographic.getMaxX(), geographic.getMaxY()});
 
       // TODO for now, we do not manage the semantics for the MergeMode
       HMRaster.MergeMode mergeMode = HMRaster.MergeMode.SUBSTITUTE;
@@ -337,22 +338,6 @@ public class StacResource {
       scope.debug("Found " + items.size() + " STAC items.");
       sortByDate(items, scope);
 
-        RegionMap region =
-          RegionMap.fromBoundsAndGrid(
-              space.getEnvelope().getMinX(),
-              space.getEnvelope().getMaxX(),
-              envelope.getMinY(),
-              envelope.getMaxY(),
-              (int) grid.getXCells(),
-              (int) grid.getYCells());
-
-      ReferencedEnvelope regionEnvelope =
-          new ReferencedEnvelope(
-              region.toEnvelope(), ((ProjectionImpl) space.getProjection()).getCRS());
-
-      RegionMap regionTransformed =
-          RegionMap.fromEnvelopeAndGrid(
-              regionEnvelope, (int) grid.getXCells(), (int) grid.getYCells());
 
       var p = new Predicate<HMStacAsset>() {
 
@@ -412,23 +397,23 @@ public class StacResource {
           }
       }
 
-      // Allow transform ensures the process to finish, but we shouldn't bet on the resulting data.
-      final boolean allowTransform = true;
-      HMRaster outRaster =
-          collection.readRasterBandOnRegion(
-              regionTransformed, p, items, allowTransform, mergeMode, lpm);
-
-      CoordinateReferenceSystem targetCRS = HMCrsRegistry.INSTANCE.getCrs("4326");
-      if (!HMCrsRegistry.crsEquals(outRaster.getCrs(),targetCRS)) {
-        var transformer = new HMCrsTransformer(outRaster.getCrs(), targetCRS);
-        transformer.setAcceptLenientDatumShift(true);
-        outRaster = transformer.transform(outRaster);
+      GridCoverage coverage;
+      if (items.size() == 1 && items.getFirst().getEpsg() != null) {
+        var item = items.getFirst();
+        var asset = item.getAssets().stream().filter(p).findFirst().orElseThrow(
+            () -> new KlabResourceAccessException("No STAC raster asset " + assetId));
+        if (!(asset.getHandler() instanceof IHMStacAssetRasterHandler reader)) {
+          throw new KlabResourceAccessException("STAC asset " + assetId + " is not a raster");
+        }
+        // The HM mosaic is single-band. A single asset can supply its original sample dimensions.
+        var region = request.transform(CRS.decode("EPSG:" + item.getEpsg(), true), true);
+        coverage = reader.readRaster(RegionMap.fromEnvelopeAndGrid(region, cols, rows));
+      } else {
+        var region = RegionMap.fromEnvelopeAndGrid(geographic, cols, rows);
+        var mosaic = collection.readRasterBandOnRegion(region, p, items, true, mergeMode, lpm);
+        if (mosaic == null) throw new KlabResourceAccessException("No STAC raster data for " + assetId);
+        coverage = mosaic.buildCoverage();
       }
-
-      HMRaster paddedRaster = new HMRaster.HMRasterWritableBuilder().setName("padded").setRegion(region)
-              .setCrs(targetCRS).setNoValue(outRaster.getNovalue()).build();
-      paddedRaster.mapRaster(null, outRaster, null);
-      GridCoverage coverage = outRaster.buildCoverage();
 
       if (band != null) { // Which means theat it's a Multi Band COG
         coverage = (GridCoverage) Operations.DEFAULT.selectSampleDimension(coverage, new int[]{band});
@@ -503,7 +488,7 @@ public class StacResource {
         throw new KlabResourceAccessException("Cannot access the collection at " + url);
       }
       this.data = response.getBody().getObject();
-      if (data.has("type") || !data.getString("type").equalsIgnoreCase("Feature")) {
+      if (!data.has("type") || !data.getString("type").equalsIgnoreCase("Feature")) {
         nonStandardWarnings.add("The STAC collection " + this.url + " does not have type=item.");
         throw new KlabResourceAccessException("Data at " + url + " is not a valid STAC item");
       }

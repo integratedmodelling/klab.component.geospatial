@@ -13,7 +13,8 @@ import org.integratedmodelling.klab.api.services.resources.adapters.Importer;
 import org.integratedmodelling.klab.api.services.resources.adapters.Parameter;
 import org.integratedmodelling.klab.api.services.resources.adapters.ResourceAdapter;
 import org.integratedmodelling.klab.api.services.runtime.Notification;
-import org.integratedmodelling.klab.api.utils.Utils;
+import org.integratedmodelling.klab.api.collections.Parameters;
+import org.integratedmodelling.klab.api.services.runtime.extension.KlabFunction;
 
 /**
  * File-based rasters, not embeddable. The implementation should enable promotion to STAC or WCS on
@@ -25,11 +26,16 @@ import org.integratedmodelling.klab.api.utils.Utils;
     type = Artifact.Type.NUMBER,
     fillCurve = Data.FillCurve.D2_XY,
     parameters = {
-      // TODO
-      @Parameter(
-          name = RasterAdapter.NODATA_PARAM,
-          type = Artifact.Type.NUMBER,
-          description = "No data value")
+      @Parameter(name = RasterAdapter.NODATA_PARAM, type = Artifact.Type.NUMBER, optional = true,
+          urnParameter = true, description = "Override the source NoData value"),
+      @Parameter(name = RasterAdapter.BAND_PARAM, type = Artifact.Type.NUMBER, optional = true,
+          urnParameter = true, description = "Zero-based band"),
+      @Parameter(name = RasterAdapter.BANDMIXER_PARAM, type = Artifact.Type.TEXT, optional = true,
+          urnParameter = true, description = "Band mixing operation"),
+      @Parameter(name = RasterAdapter.INTERPOLATION_PARAM, type = Artifact.Type.TEXT, optional = true,
+          urnParameter = true, description = "Resampling method"),
+      @Parameter(name = RasterAdapter.TRANSFORM_PARAM, type = Artifact.Type.TEXT, optional = true,
+          urnParameter = true, description = "Transformation of valid samples")
     })
 public class RasterAdapter {
 
@@ -80,7 +86,7 @@ public class RasterAdapter {
 
     public static Interpolation fromField(String field) {
       for (Interpolation it : Interpolation.values()) {
-        if (it.field.equals(field)) {
+        if (it.field.equalsIgnoreCase(field) || it.name().replace('_', '-').equalsIgnoreCase(field)) {
           return it;
         }
       }
@@ -92,15 +98,13 @@ public class RasterAdapter {
   public void encode(
       Resource resource,
       Urn urn,
-      Storage.DoubleScanner builder,
+      @KlabFunction.Output Storage.DoubleScanner builder,
       Geometry geometry,
       Observable observable,
       ContextScope scope) {
-//    scope.info(Notification.debug("Encoding a raster."));
-    GridCoverage coverage = RasterEncoder.INSTANCE.getCoverage(resource, geometry);
-
-    RasterEncoder.INSTANCE.encodeFromCoverage(
-        resource, Utils.Resources.overrideParameters(resource, urn), coverage, geometry, builder, scope);
+    var overrides = Parameters.<String>create(urn.getParameters());
+    var encoder = RasterEncoder.INSTANCE;
+    encoder.encodeFile(resource, overrides, encoder.sourceFile(resource), geometry, builder, scope);
   }
 
   @Importer(
@@ -109,13 +113,19 @@ public class RasterAdapter {
       description = "Imports a raster resource",
       mediaType = "image/tiff;application=geotiff",
       fileExtensions = {"tif", "tiff"})
-  public static String importGeotiff() {
-    return null;
+  public static org.integratedmodelling.klab.api.services.resources.ResourceSet importGeotiff(java.io.File file,
+      org.integratedmodelling.klab.api.services.ResourcesService service,
+      org.integratedmodelling.klab.api.scope.UserScope scope) throws Exception {
+    return GeospatialFiles.ingest(GeospatialFiles.raster(file), service, scope);
   }
 
   @ResourceAdapter.Validator(phase = ResourceAdapter.Validator.LifecyclePhase.LocalImport)
   public Notification validateImported(Resource resource) {
-    // TODO
-    return Notification.info("Raster imported.", Notification.Outcome.Success);
+    try {
+      GeospatialFiles.raster(RasterEncoder.INSTANCE.sourceFile(resource));
+      return Notification.info("Raster imported.", Notification.Outcome.Success);
+    } catch (RuntimeException failure) {
+      return Notification.error("Invalid raster: " + failure.getMessage());
+    }
   }
 }

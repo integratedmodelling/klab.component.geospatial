@@ -28,8 +28,7 @@ import org.integratedmodelling.klab.api.scope.ContextScope;
 import org.integratedmodelling.klab.runtime.scale.space.EnvelopeImpl;
 
 /**
- * Geotools utilities. All scanners are assumed to scan according to {@link
- * org.integratedmodelling.klab.api.data.Data.FillCurve#D2_XY}.
+ * Conversion between k.LAB spatial partitions and GeoTools coverages.
  */
 public class Geotools {
 
@@ -152,7 +151,7 @@ public class Geotools {
 
   public static GridCoverage2D stateToCoverage(
       Observation state, Storage.DoubleScanner scanner, ContextScope scope, boolean addKey) {
-    return stateToCoverage(state, scanner, DataBuffer.TYPE_FLOAT, Float.NaN, scope, addKey);
+    return stateToCoverage(state, scanner, DataBuffer.TYPE_DOUBLE, Float.NaN, scope, addKey);
   }
 
   public static GridCoverage2D stateToCoverage(
@@ -216,42 +215,15 @@ public class Geotools {
    * Grid, int, Object)} can later be called.
    */
   public static WritableRaster makeRaster(Geometry geometry, int type, Object noDataValue) {
-    /*
-     * build a coverage.
-     *
-     * TODO use a raster of the appropriate type - for now there is apparently a bug in geotools
-     * that makes it work only with float.
-     */
-    var grid = GeometryRepository.INSTANCE.scale(geometry).getSpace().as(Tile.class).getGrid();
-    WritableRaster raster =
-        RasterFactory.createBandedRaster(
-            type, (int) grid.getXCells(), (int) grid.getYCells(), 1, null);
-
-    RasterFactory.createBandedRaster(type, (int) grid.getXCells(), (int) grid.getYCells(), 1, null);
-
-    if (noDataValue instanceof Integer) {
-      int ii = (Integer) noDataValue;
-      for (int x = 0; x < grid.getXCells(); x++) {
-        for (int y = 0; y < grid.getYCells(); y++) {
-          raster.setSample(x, y, 0, ii);
-        }
-      }
-    } else if (noDataValue instanceof Float) {
-      float ii = (Float) noDataValue;
-      for (int x = 0; x < grid.getXCells(); x++) {
-        for (int y = 0; y < grid.getYCells(); y++) {
-          raster.setSample(x, y, 0, ii);
-        }
-      }
-    } else if (noDataValue instanceof Double) {
-      double ii = (Double) noDataValue;
-      for (int x = 0; x < grid.getXCells(); x++) {
-        for (int y = 0; y < grid.getYCells(); y++) {
-          raster.setSample(x, y, 0, ii);
-        }
-      }
+    var shape = geometry.dimension(Geometry.Dimension.Type.SPACE).getShape();
+    int width = Math.toIntExact(shape.get(0));
+    int height = Math.toIntExact(shape.get(1));
+    var raster = RasterFactory.createBandedRaster(type, width, height, 1, null);
+    if (noDataValue instanceof Number missing) {
+      double[] row = new double[width];
+      java.util.Arrays.fill(row, missing.doubleValue());
+      for (int y = 0; y < height; y++) raster.setSamples(0, y, width, 1, 0, row);
     }
-
     return raster;
   }
 
@@ -285,132 +257,33 @@ public class Geotools {
       ContextScope scope,
       Function<Object, Object> transformation) {
 
-    var scale = GeometryRepository.INSTANCE.scale(scanner.shard().getGeometry());
-    var grid = scale.getSpace().as(Tile.class).getGrid();
-    var envelope = scale.getSpace().getEnvelope();
-    var dataKey = scope.getDigitalTwin().getStorageManager().getStorage(state).getKey();
-    /*
-     * build a coverage.
-     *
-     * TODO use a raster of the appropriate type - for now there is apparently a bug in geotools
-     * that makes it work only with float.
-     */
-    WritableRaster raster =
-        RasterFactory.createBandedRaster(
-            type, (int) grid.getXCells(), (int) grid.getYCells(), 1, null);
-    /*
-     * pre-fill with nodata (the thing is filled with 0s).
-     */
-    for (int x = 0; x < grid.getXCells(); x++) {
-      for (int y = 0; y < grid.getYCells(); y++) {
-        raster.setSample(x, y, 0, noDataValue);
-      }
+    if (addKey) throw new KlabUnimplementedException("grid rendering with data key unported");
+    var geometry = partitionGeometry(scanner);
+    var raster = makeRaster(geometry, type, noDataValue);
+    var xy = new long[2];
+    while (scanner.hasNext()) {
+      scanner.spatialCoordinates(xy);
+      boolean valid = scanner.isValid();
+      Object value = fetch(scanner);
+      if (!valid || value == null) continue;
+      if (transformation != null) value = transformation.apply(value);
+      if (value == null) continue;
+      double sample;
+      if (scanner instanceof Storage.KeyScanner<?> keyed) sample = keyed.key().reverseLookup(value);
+      else if (value instanceof Number number) sample = number.doubleValue();
+      else if (value instanceof Boolean flag) sample = flag ? 1 : 0;
+      else throw new IllegalArgumentException("Unsupported raster value " + value);
+      raster.setSample(Math.toIntExact(xy[0]), raster.getHeight() - 1 - Math.toIntExact(xy[1]), 0, sample);
     }
+    return makeCoverage(state.getObservable().getName(), raster, geometry);
+  }
 
-    double min = Double.NaN;
-    double max = Double.NaN;
-    long ndata = 0;
-    var mapper =
-        scanner
-            .shard()
-            .getShardingStrategy()
-            .getCurve()
-            .mapperTo(Data.FillCurve.D2_XY, scale.getSpace());
-
-    /*
-     * only go through active cells. State should have been located through a proxy for other
-     * extents.
-     */
-    for (int i = 0; i < scanner.size(); i++) {
-
-      var xy = mapper.offsets(i);
-
-      Object o = fetch(scanner);
-      if (o == null || (o instanceof Double && Double.isNaN((Double) o))) {
-        raster.setSample((int) xy[0], (int) xy[1], 0, noDataValue);
-      } else if (o instanceof Number) {
-        if (transformation != null) {
-          o = transformation.apply(o);
-        }
-        float value = ((Number) o).floatValue();
-        if (Double.isNaN(min) || min > value) {
-          min = value;
-        }
-        if (Double.isNaN(max) || max < value) {
-          max = value;
-        }
-        ndata++;
-        raster.setSample((int) xy[0], (int) xy[1], 0, value);
-      } else if (o instanceof Boolean) {
-        if (transformation != null) {
-          o = transformation.apply(o);
-        }
-        ndata++;
-        raster.setSample((int) xy[0], (int) xy[1], 0, (float) (((Boolean) o) ? 1. : 0.));
-      } else if (o instanceof Concept) {
-        if (transformation != null) {
-          o = transformation.apply(o);
-        }
-        ndata++;
-        raster.setSample((int) xy[0], (int) xy[1], 0, (float) dataKey.reverseLookup((Concept) o));
-      }
+  private static Geometry partitionGeometry(Storage.Scanner scanner) {
+    try {
+      return GeometryRepository.INSTANCE.get(scanner.view().partition().geometry(), Geometry.class);
+    } catch (UnsupportedOperationException legacy) {
+      return scanner.shard().getGeometry();
     }
-
-    GridSampleDimension key = null;
-    boolean pork = false;
-    if (addKey) { // TODO reintegrate
-      throw new KlabUnimplementedException("grid rendering with data key unported");
-      //      Pair<RasterSymbolizer, String> rs = Renderer.INSTANCE.getRasterSymbolizer(state,
-      // locator);
-      //      RasterSymbolizer symbolizer = rs == null ? null : rs.getFirst();
-      //      if (symbolizer != null && symbolizer.getColorMap() != null) {
-      //        Category[] categories = new
-      // Category[symbolizer.getColorMap().getColorMapEntries().length];
-      //        int i = 0;
-      //
-      //        for (ColorMapEntry entry : symbolizer.getColorMap().getColorMapEntries()) {
-      //
-      //          Category category = null;
-      //          Object value = null;
-      //          Color color = Color.decode(entry.getColor().toString());
-      //          String label = entry.getLabel();
-      //
-      //          if (entry.getQuantity() instanceof Literal) {
-      //            value = ((Literal) entry.getQuantity()).getValue();
-      //          }
-      //
-      //          if (value instanceof Number) {
-      //            category = new Category(label, color, ((Number) value).doubleValue());
-      //          } else {
-      //            pork = true;
-      //          }
-      //
-      //          categories[i] = category;
-      //          i++;
-      //        }
-      //        key =
-      //            new GridSampleDimension(
-      //                "Categories created following k.LAB model specifications",
-      //                categories,
-      //                symbolizer.getUnitOfMeasure());
-      //      }
-    }
-
-    // TODO stick these somewhere
-    Map<String, Object> properties = new HashMap<>();
-    properties.put("dataRange", new double[] {min, max});
-    properties.put("dataCount", ndata);
-
-    // System.out.println(state.getObservable().getReferenceName() + " raster has range " + min
-    // + " to " + max + " (" + ndata + ")");
-
-    var jtsEnvelope = checkEnvelope(envelope);
-    if (key == null || pork) {
-      return rasterFactory.create(state.getObservable().getName(), raster, jtsEnvelope);
-    }
-
-    return rasterFactory.create(
-        state.getObservable().getName(), raster, jtsEnvelope, new GridSampleDimension[] {key});
   }
 
   private static Object fetch(Storage.Scanner scanner) {
@@ -419,8 +292,9 @@ public class Geotools {
       case Storage.IntScanner iScanner -> iScanner.get();
       case Storage.BooleanScanner bScanner -> bScanner.get();
       case Storage.FloatScanner fScanner -> fScanner.get();
-      case Storage.KeyScanner kScanner -> kScanner.get();
-      default -> null;
+      case Storage.LongScanner lScanner -> lScanner.get();
+      case Storage.KeyScanner<?> kScanner -> kScanner.get();
+      default -> throw new IllegalArgumentException("Unsupported raster scanner " + scanner.getClass());
     };
   }
 
@@ -553,67 +427,29 @@ public class Geotools {
       Function<long[], Boolean> coordinateChecker,
       ContextScope scope) {
 
-    var scale = GeometryRepository.INSTANCE.scale(scanner.shard().getGeometry());
-    var grid = scale.getSpace().as(Tile.class).getGrid();
-    var dataKey = scope.getDigitalTwin().getStorageManager().getStorage(observation).getKey();
-    double min = Double.NaN;
-    double max = Double.NaN;
-    long ndata = 0;
-
-    RenderedImage image = layer.getRenderedImage();
-    var iterator = RandomIterFactory.create(image, null);
-    var mapper =
-        scanner
-            .shard()
-            .getShardingStrategy()
-            .getCurve()
-            .mapperTo(Data.FillCurve.D2_XY, scale.getSpace());
-
-    for (int i = 0; i < grid.size(); i++) {
-
-      long[] xy = mapper.offsets(i);
-      Double value = iterator.getSampleDouble((int) xy[0], (int) xy[1], 0);
-      //      ILocator spl = locator.at(ISpace.class, xy[0], xy[1]);
-      if (transformation != null) {
-        value = transformation.apply(value);
+    var geometry = partitionGeometry(scanner);
+    var xy = new long[2];
+    try (var samples = new RasterSamples(layer, geometry, 0, null, null)) {
+      while (scanner.hasNext()) {
+        scanner.spatialCoordinates(xy);
+        double value = coordinateChecker == null || coordinateChecker.apply(xy)
+            ? samples.value(xy[0], xy[1]) : Double.NaN;
+        if (transformation != null && !Double.isNaN(value)) value = transformation.apply(value);
+        addValue(scanner, value);
       }
-      if (coordinateChecker != null) {
-        if (!coordinateChecker.apply(xy)) {
-          value = Double.NaN;
-        }
-      }
-
-      if (Double.isNaN(min) || min > value) {
-        min = value;
-      }
-      if (Double.isNaN(max) || max < value) {
-        max = value;
-      }
-
-      if (!Double.isNaN(value)) {
-        ndata++;
-      }
-
-      //      for (ILocator spp : spl) {
-      addValue(scanner, value, dataKey);
-      //      }
     }
-
-    // System.out.println(state.getObservable().getReferenceName() + " raster has range " + min
-    // + " to " + max + " (" + ndata + ")");
-
   }
 
-  private static void addValue(Storage.Scanner scanner, Double value, DataKey dataKey) {
+  private static void addValue(Storage.Scanner scanner, double value) {
     switch (scanner) {
-      case Storage.DoubleScanner dScanner -> dScanner.add(value);
-      case Storage.IntScanner iScanner -> iScanner.add(value.intValue());
-      case Storage.BooleanScanner bScanner -> bScanner.add(value.intValue() != 0);
-      case Storage.FloatScanner fScanner -> fScanner.add(value.floatValue());
-      case Storage.KeyScanner kScanner -> kScanner.add(dataKey);
-      default -> {}
+      case Storage.DoubleScanner s -> s.add(value);
+      case Storage.FloatScanner s -> s.add((float) value);
+      case Storage.IntScanner s -> s.add(Double.isNaN(value) ? Integer.MIN_VALUE : (int) value);
+      case Storage.LongScanner s -> s.add(Double.isNaN(value) ? Long.MIN_VALUE : (long) value);
+      case Storage.BooleanScanner s -> s.add(!Double.isNaN(value) && value != 0);
+      case Storage.KeyScanner s -> s.add(Double.isNaN(value) ? null : (java.io.Serializable) s.key().lookup((int) value));
+      default -> throw new IllegalArgumentException("Unsupported raster scanner " + scanner.getClass());
     }
-    ;
   }
 
   //  /**

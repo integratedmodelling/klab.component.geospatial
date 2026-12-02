@@ -7,8 +7,11 @@ import java.net.MalformedURLException;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
-import kong.unirest.HttpResponse;
-import kong.unirest.Unirest;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.time.Duration;
 import org.apache.commons.io.IOUtils;
 import org.apache.commons.jxpath.JXPathContext;
 import org.integratedmodelling.common.authentication.Authentication;
@@ -21,6 +24,7 @@ import org.integratedmodelling.klab.api.data.Version;
 import org.integratedmodelling.klab.api.data.mediation.NumericRange;
 import org.integratedmodelling.klab.api.exceptions.KlabAuthorizationException;
 import org.integratedmodelling.klab.api.exceptions.KlabInternalErrorException;
+import org.integratedmodelling.klab.api.exceptions.KlabIOException;
 import org.integratedmodelling.klab.api.exceptions.KlabUnimplementedException;
 import org.integratedmodelling.klab.api.geometry.Geometry;
 import org.integratedmodelling.klab.api.scope.Scope;
@@ -73,13 +77,49 @@ public class WCSServiceManager {
 
   //      FileSystemCacheBuilder.newBuilder().maximumSize(300L).softValues().build();
 
-  /** TODO Unirest should be removed and normal HttpClient (or Utils.Http.Client) should be used. */
-  static {
-    // Note: SSL verification is disabled for compatibility with some WCS services
-    // In production should probably enable SSL verification and properly
-    // configure trusted certificates, or provide a parameter to configure the service
-    // explicitly.
-    Unirest.config().verifySsl(false);
+  private static final HttpClient HTTP = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(30)).build();
+
+  private <T> HttpResponse<T> request(URI uri, HttpResponse.BodyHandler<T> handler) throws IOException {
+    URI origin = URI.create(serviceUrl);
+    for (int redirects = 0; redirects <= 5; redirects++) {
+      var request = HttpRequest.newBuilder(uri).timeout(Duration.ofMinutes(5)).GET();
+      if (authorization != null && sameOrigin(origin, uri)) {
+        request.header("Authorization", authorization.getAuthorization());
+      }
+      HttpResponse<T> response;
+      try {
+        response = HTTP.send(request.build(), handler);
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+        throw new IOException("Interrupted retrieving WCS data", e);
+      }
+      int status = response.statusCode();
+      if (status != 301 && status != 302 && status != 303 && status != 307 && status != 308) return response;
+      if (response.body() instanceof InputStream body) body.close();
+      var location = response.headers().firstValue("location").orElseThrow(() -> new IOException("Missing WCS redirect location"));
+      URI next = uri.resolve(location);
+      if ("https".equalsIgnoreCase(uri.getScheme()) && !"https".equalsIgnoreCase(next.getScheme())) {
+        throw new IOException("Insecure WCS redirect");
+      }
+      uri = next;
+    }
+    throw new IOException("Too many WCS redirects");
+  }
+
+  private static boolean sameOrigin(URI a, URI b) {
+    return a.getScheme().equalsIgnoreCase(b.getScheme()) && a.getHost().equalsIgnoreCase(b.getHost())
+        && port(a) == port(b);
+  }
+
+  private static int port(URI uri) {
+    return uri.getPort() >= 0 ? uri.getPort() : "https".equalsIgnoreCase(uri.getScheme()) ? 443 : 80;
+  }
+
+  private InputStream openStream(URL url) throws IOException {
+    var response = request(URI.create(url.toExternalForm()), HttpResponse.BodyHandlers.ofInputStream());
+    if (response.statusCode() / 100 == 2) return response.body();
+    response.body().close();
+    throw new IOException("WCS request returned HTTP " + response.statusCode());
   }
 
   /**
@@ -140,40 +180,18 @@ public class WCSServiceManager {
   }
 
   public class WCSLayer {
+    public InputStream openCoverage(URL url) throws IOException {
+      return openStream(url);
+    }
 
     class Band {
-      public Band(Map<?, ?> data) {
-        if (data.containsKey("field")) {
-          data = (Map<?, ?>) data.get("field");
-        }
-        this.name = data.get("-name").toString();
-        Map<?, ?> quantity = (Map<?, ?>) data.get("swe:Quantity");
-        if (quantity.containsKey("swe:constraint")) {
-
-          String interval =
-              Utils.Maps.get(
-                  quantity, "swe:constraint/swe:AllowedValues/swe:interval", String.class);
-
-          double[] nils = Utils.Numbers.doubleArrayFromString(interval, "\\s+");
-          if (Utils.Numbers.equal(nils[0], nils[1])) {
-            // it's the nodata value - but it's supposed to be the allowed interval.
-            this.nodata.add(nils[0]);
-          } else {
-            this.boundaries = NumericRange.create(nils[0], nils[1], false, false);
-          }
-
-          if (quantity.containsKey("swe:nilValues")) {
-
-            String nilval =
-                Utils.Maps.get(
-                    quantity, "swe:nilValues/swe:NilValues/swe:nilValue/#text", String.class);
-            if (nilval == null) {
-              Logging.INSTANCE.warn(
-                  "WCS: null key in nilValues is not null anymore: revise Geotools API versions");
-            } else {
-              this.nodata.add(Double.parseDouble(nilval));
-            }
-          }
+      Band(org.w3c.dom.Element field) {
+        this.name = field.getAttribute("name");
+        for (var e : elements(field, "nilValue")) this.nodata.add(Double.parseDouble(e.getTextContent().trim()));
+        var interval = first(field, "interval");
+        if (interval != null) {
+          var bounds = numbers(interval.getTextContent());
+          if (bounds.length == 2) boundaries = NumericRange.create(bounds[0], bounds[1], false, false);
         }
       }
 
@@ -187,6 +205,7 @@ public class WCSServiceManager {
     // identifier from describeCoverage, to use for retrieval (includes namespace in
     // Geoserver)
     private String identifier;
+    private String xAxis, yAxis;
     // envelope in WGS84 from capabilities
     private Envelope wgs84envelope;
     // if this is empty, we don't know from the server and we should just try,
@@ -276,242 +295,51 @@ public class WCSServiceManager {
      * Retrieves and parses coverage description from the WCS service. This method is called by
      * getter methods to ensure the layer information is up-to-date.
      */
-    private void describeCoverage() {
-      // Check if we need to refresh the coverage information
-      if (!finished || (System.currentTimeMillis() - timestamp) > layerInfoExpirationMilliseconds) {
+    private synchronized void describeCoverage() {
+      if (finished && System.currentTimeMillis() - timestamp <= layerInfoExpirationMilliseconds) return;
+      var parameter = version.getMajor() == 2 ? "coverageId" : version.getMinor() == 0 ? "coverage" : "identifiers";
+      var uri = org.integratedmodelling.geospatial.adapters.CatalogueHttp.query(URI.create(serviceUrl),
+          Map.of("service", "WCS", "version", version.toString(), "request", "DescribeCoverage", parameter, name));
+      try (var stream = openStream(uri.toURL())) {
+        var root = org.integratedmodelling.geospatial.adapters.CatalogueHttp.xml(stream);
+        if (!root.getLocalName().contains("CoverageDescription")) throw new IOException("Expected a WCS coverage description");
+        identifier = name;
+        originalProjection = Projection.getLatLon();
+        originalEnvelope = wgs84envelope;
+        var nativeBounds = first(root, "Envelope");
+        if (nativeBounds == null) nativeBounds = first(root, "BoundingBox");
+        if (nativeBounds != null) {
+          String crs = nativeBounds.getAttribute("srsName");
+          if (crs.isBlank()) crs = nativeBounds.getAttribute("crs");
+          if (!crs.isBlank()) originalProjection = Projection.of(crs);
+          String[] axes = nativeBounds.getAttribute("axisLabels").trim().split("\\s+");
+          boolean yFirst = axes.length >= 2 ? northAxis(axes[0])
+              : crs.contains("urn:") && originalProjection.flipsCoordinates();
+          if (axes.length >= 2) { xAxis = axes[yFirst ? 1 : 0]; yAxis = axes[yFirst ? 0 : 1]; }
+          var bounds = corners(nativeBounds, originalProjection, yFirst);
+          if (bounds != null) originalEnvelope = bounds;
+        }
+        var grid = first(root, "GridEnvelope");
+        if (grid != null) {
+          double[] lo = numbers(label(grid, "low")), hi = numbers(label(grid, "high"));
+          gridShape = new int[] {Math.toIntExact((long)(hi[0] - lo[0]) + 1), Math.toIntExact((long)(hi[1] - lo[1]) + 1)};
+        }
+        supportedProjections.clear();
+        supportedProjections.add(originalProjection);
+        bands.clear(); nodata.clear();
+        for (var field : elements(root, "field")) bands.add(new Band(field));
+        for (var nulls : elements(root, "nullValues")) {
+          for (var nil : elements(nulls, "singleValue")) {
+            try { nodata.add(Double.parseDouble(nil.getTextContent().trim())); } catch (NumberFormatException ignored) {}
+          }
+        }
+        error = false;
         finished = true;
         timestamp = System.currentTimeMillis();
-
-        try {
-          // Build the URL for describeCoverage request
-          URL url =
-              Utils.URLs.newURL(
-                  serviceUrl
-                      + "?service=WCS&version="
-                      + version
-                      + "&request=DescribeCoverage&"
-                      + (version.getMajor() >= 2 ? "coverageId=" : "identifiers=")
-                      + name);
-
-          Map<?, ?> coverage = null;
-
-          // Check if we have a cached response
-          String cached = wcsCache.get /*IfPresent*/(url.toString());
-          if (cached != null) {
-            Map<?, ?> map = Utils.Json.parseObject(cached, Map.class);
-            coverage = map;
-            Logging.INSTANCE.debug("Using cached coverage description for " + name);
-          }
-
-          // If not in cache, fetch from service
-          if (coverage == null) {
-            try (InputStream input = url.openStream()) {
-              String content = IOUtils.toString(input, StandardCharsets.UTF_8);
-              coverage = U.fromXmlMap(content);
-              Map<Object, Object> tocache = new HashMap<>(coverage);
-              tocache.put("timestamp", System.currentTimeMillis());
-              wcsCache.put(url.toString(), Utils.Json.asString(tocache));
-              Logging.INSTANCE.debug("Retrieved coverage description for " + name);
-            } catch (IOException e) {
-              error = true;
-              message = "Failed to retrieve coverage description: " + e.getMessage();
-              Logging.INSTANCE.error(
-                  "Error retrieving coverage description for " + name + ": " + e.getMessage(), e);
-            }
-          }
-
-          // Parse the coverage information
-          if (coverage != null) {
-            if (version.getMajor() >= 2) {
-              parseV2(coverage);
-            } else {
-              parseV1(coverage);
-            }
-          }
-
-        } catch (Throwable t) {
-          this.error = true;
-          this.message = "Error processing coverage description: " + t.getMessage();
-          Logging.INSTANCE.error(
-              "Error processing coverage description for " + name + ": " + t.getMessage(), t);
-        }
-      }
-    }
-
-    /**
-     * Parses coverage description from WCS 1.x service.
-     *
-     * @param coverage the coverage description map
-     */
-    private void parseV1(Map<?, ?> coverage) {
-      try {
-        // Extract identifier
-        this.identifier = coverage.get(IDENTIFIER).toString();
-
-        // Extract supported projections
-        JXPathContext context = JXPathContext.newContext(coverage);
-        if (coverage.get(SUPPORTED_CRS) instanceof Collection) {
-          for (Object crs : ((Collection<?>) coverage.get(SUPPORTED_CRS))) {
-            Projection projection = Projection.of(crs.toString());
-            this.supportedProjections.add(projection);
-          }
-        }
-
-        // Default to WGS84 envelope and projection
-        this.originalEnvelope = wgs84envelope;
-        this.originalProjection = Projection.getLatLon();
-
-        // Extract bounding box information
-        for (Iterator<?> it = context.iterate("Domain/BoundingBox"); it.hasNext(); ) {
-          Map<?, ?> bbox = (Map<?, ?>) it.next();
-
-          // Ignore EPSG::4326 which has swapped coordinates, and let other specs override the
-          // defaults
-          if (bbox.get(CRS) instanceof String
-              && !bbox.get(CRS).equals("urn:ogc:def:crs:EPSG::4326")) {
-            this.originalProjection = Projection.of(bbox.get(CRS).toString());
-            double[] upperCorner =
-                Utils.Numbers.doubleArrayFromString(
-                    ((Map<?, ?>) bbox).get(UPPER_CORNER).toString(), "\\s+");
-            double[] lowerCorner =
-                Utils.Numbers.doubleArrayFromString(
-                    ((Map<?, ?>) bbox).get(LOWER_CORNER).toString(), "\\s+");
-            this.originalEnvelope =
-                Envelope.of(
-                    lowerCorner[0],
-                    upperCorner[0],
-                    lowerCorner[1],
-                    upperCorner[1],
-                    Projection.getLatLon());
-          }
-        }
-
-        // Extract range information (nodata values)
-        if (coverage.get(RANGE) instanceof Map) {
-          Map<?, ?> range = (Map<?, ?>) coverage.get(RANGE);
-          if (range.containsKey(NULL_VALUE)
-              && !range.get(NULL_VALUE).toString().contains(INFINITY)) {
-            // Add nodata value to the global nodata set
-            this.nodata.add(Double.parseDouble(range.get(NULL_VALUE).toString()));
-          }
-
-          // Note: Additional information that could be extracted in future:
-          // - Interpolation methods and defaults
-          // - Axis information for bands
-          // - Domain/GridCRS for grid shape
-          // - SupportedFormat
-          // - Keywords for URN metadata
-        }
-      } catch (Exception e) {
-        this.error = true;
-        this.message = "Error parsing WCS 1.x coverage description: " + e.getMessage();
-        Logging.INSTANCE.error(
-            "Error parsing WCS 1.x coverage for " + name + ": " + e.getMessage(), e);
-      }
-    }
-
-    /**
-     * Parses coverage description from WCS 2.x service.
-     *
-     * @param cov the coverage description map
-     */
-    private void parseV2(Map<?, ?> cov) {
-      try {
-        // Default to name and WGS84 envelope/projection
-        this.identifier = this.name;
-        this.originalEnvelope = this.wgs84envelope;
-        this.originalProjection = Projection.getLatLon();
-
-        // Extract coverage description
-        Map<?, ?> coverage =
-            Utils.Maps.get(cov, "wcs:CoverageDescriptions/wcs:CoverageDescription", Map.class);
-
-        // Get coverage ID if available
-        if (Utils.Maps.get(coverage, COVERAGE_ID, String.class) instanceof String) {
-          this.identifier = coverage.get(COVERAGE_ID).toString();
-        }
-
-        // Extract bounding box information
-        Map<?, ?> bounds = (Map<?, ?>) coverage.get("gml:boundedBy");
-        this.originalProjection =
-            Projection.of(Utils.Maps.get(bounds, "gml:Envelope/-srsName", String.class));
-        double[] upperCorner =
-            Utils.Numbers.doubleArrayFromString(
-                Utils.Maps.get(bounds, "gml:Envelope/gml:upperCorner", String.class), "\\s+");
-        double[] lowerCorner =
-            Utils.Numbers.doubleArrayFromString(
-                Utils.Maps.get(bounds, "gml:Envelope/gml:lowerCorner", String.class), "\\s+");
-        this.originalEnvelope =
-            Envelope.of(
-                lowerCorner[0],
-                upperCorner[0],
-                lowerCorner[1],
-                upperCorner[1],
-                (Projection) this.originalProjection);
-
-        // Extract band information from rangeType
-        Map<?, ?> rangeType = Utils.Maps.get(coverage, RANGE_TYPE, Map.class);
-        if (rangeType instanceof Map && !rangeType.isEmpty()) {
-          processBandInformation(rangeType);
-        }
-
-        // Extract grid shape information from domainSet
-        Map<?, ?> domain =
-            Utils.Maps.get(
-                coverage, "gml:domainSet/gml:RectifiedGrid/gml:limits/gml:GridEnvelope", Map.class);
-        int[] gridHighRange =
-            Utils.Numbers.intArrayFromString(domain.get("gml:high").toString(), "\\s+");
-        int[] gridLowRange =
-            Utils.Numbers.intArrayFromString(domain.get("gml:low").toString(), "\\s+");
-        this.gridShape =
-            new int[] {gridHighRange[0] - gridLowRange[0], gridHighRange[1] - gridLowRange[1]};
-
-        // Note: If the projection flips coordinates, we might need to swap grid dimensions
-        // This is currently disabled but might be needed in some cases:
-        // if (this.originalProjection.flipsCoordinates()) {
-        //   this.gridShape = new int[] { this.gridShape[1], this.gridShape[0] };
-        // }
-
-      } catch (Throwable t) {
-        this.error = true;
-        this.message = "Error parsing WCS 2.x coverage description: " + t.getMessage();
-        Logging.INSTANCE.error(
-            "Error parsing WCS 2.x coverage for " + name + ": " + t.getMessage(), t);
-      }
-    }
-
-    /**
-     * Helper method to process band information from the range type.
-     *
-     * @param rangeType the range type map containing band information
-     */
-    private void processBandInformation(Map<?, ?> rangeType) {
-      Object fields = Utils.Maps.get(rangeType, "swe:DataRecord/swe:field", Object.class);
-
-      if (fields instanceof Map) {
-        // Handle single field or field container
-        if (((Map<?, ?>) fields).containsKey("field")) {
-          List<?> bandefs = (List<?>) ((Map<?, ?>) fields).get("field");
-          for (Object o : bandefs) {
-            bands.add(new Band((Map<?, ?>) o));
-          }
-        } else if (((Map<?, ?>) fields).containsKey("-name")) {
-          bands.add(new Band((Map<?, ?>) fields));
-        }
-      } else if (fields instanceof List) {
-        // Handle list of fields
-        for (Object o : (List<?>) fields) {
-          if (o instanceof Map) {
-            if (((Map<?, ?>) o).containsKey("field")) {
-              List<?> bandefs = (List<?>) ((Map<?, ?>) o).get("field");
-              for (Object fo : bandefs) {
-                bands.add(new Band((Map<?, ?>) fo));
-              }
-            } else if (((Map<?, ?>) o).containsKey("-name")) {
-              bands.add(new Band((Map<?, ?>) o));
-            }
-          }
-        }
+      } catch (Exception failure) {
+        error = true;
+        message = "Cannot describe WCS coverage " + name + ": " + failure.getMessage();
+        throw new KlabIOException(failure);
       }
     }
 
@@ -533,31 +361,13 @@ public class WCSServiceManager {
      */
     public Geometry getGeometry() {
 
+      describeCoverage();
+      var bounds = originalEnvelope != null ? originalEnvelope : wgs84envelope;
+      if (bounds == null) throw new IllegalStateException("WCS coverage has no spatial bounds: " + name);
       var gBuilder = new GeometryBuilder();
-      var builder =
-          gBuilder
-              .space()
-              .regular()
-              .boundingBox(
-                  wgs84envelope.getMinX(),
-                  wgs84envelope.getMaxX(),
-                  wgs84envelope.getMinY(),
-                  wgs84envelope.getMaxY());
-
-      if (gridShape != null) {
-        builder = builder.size((long) gridShape[0], (long) gridShape[1]);
-      }
-
-      if (originalProjection != null && originalEnvelope != null) {
-        if (originalProjection.flipsCoordinates()) {
-          // use the WGS84
-          builder = builder.projection(Projection.DEFAULT_PROJECTION_CODE);
-        } else {
-          builder = builder.projection(originalProjection.getCode());
-        }
-      } else if (wgs84envelope != null) {
-        builder = builder.projection(Projection.DEFAULT_PROJECTION_CODE);
-      }
+      var builder = gBuilder.space().regular().projection(bounds.getProjection().getCode())
+          .boundingBox(bounds.getMinX(), bounds.getMaxX(), bounds.getMinY(), bounds.getMaxY());
+      if (gridShape != null) builder.size((long) gridShape[0], (long) gridShape[1]);
 
       if (this.temporalExtension != null) {
         gBuilder
@@ -626,32 +436,33 @@ public class WCSServiceManager {
   }
 
   public WCSServiceManager(String serviceUrl, Version version, Scope scope) {
+    this(version, serviceUrl, authorizationFor(serviceUrl, scope));
+  }
+
+  private static Authorization authorizationFor(String url, Scope scope) {
+    if (!(scope instanceof UserScope user) || user.getUser() == null
+        || !user.getUser().isAuthenticated() || user.getUser().isAnonymous()) return null;
+    var credentials = Authentication.INSTANCE.getCredentials(url, scope);
+    if (credentials == null) return null;
+    var authorization = new Authorization(credentials, url);
+    if (!authorization.isOnline()) throw new KlabAuthorizationException("WCS credentials rejected for " + url);
+    return authorization;
+  }
+
+  WCSServiceManager(Version version, String serviceUrl, Authorization authorization) {
     this.serviceUrl = serviceUrl;
     this.version = version;
-
-    // Handle authentication if credentials are available
-    ExternalAuthenticationCredentials credentials =
-        scope instanceof UserScope user && user.getUser() != null
-                && user.getUser().isAuthenticated() && !user.getUser().isAnonymous()
-            ? Authentication.INSTANCE.getCredentials(serviceUrl, scope)
-            : null;
-    if (credentials != null) {
-      this.authorization = new Authorization(credentials);
-      if (!this.authorization.isOnline()) {
-        throw new KlabAuthorizationException(
-            "authorization credentials for " + serviceUrl + " rejected");
-      }
-    }
+    this.authorization = authorization;
 
     try {
       // Build the URL for getCapabilities request
       String url = serviceUrl + "?service=WCS&request=getCapabilities&version=" + version;
 
       // Make HTTP request to get capabilities
-      HttpResponse<String> response = Unirest.get(url).asString();
+      var response = request(URI.create(url), HttpResponse.BodyHandlers.ofString());
 
-      if (response.isSuccess()) {
-        String content = response.getBody();
+      if (response.statusCode() / 100 == 2) {
+        String content = response.body();
 
         // Hash the content to check if it has changed since last request
         String hash = Utils.Strings.hash(content);
@@ -671,105 +482,28 @@ public class WCSServiceManager {
         Logging.INSTANCE.info("WCS catalog at " + url + " retrieved successfully");
         wcsCache.put(url.toString(), hash);
 
-        // Parse the XML content
-        Map<?, ?> capabilitiesType = (Map<?, ?>) U.fromXmlMap(content);
-
-        if (version.getMajor() == 1) {
-          // Process WCS 1.x capabilities
-          // Get coverage offerings from WCS 1.x capabilities
-          for (Object o :
-              Utils.Maps.get(
-                  capabilitiesType,
-                  "WCS_Capabilities/ContentMetadata/CoverageOfferingBrief",
-                  List.class)) {
-            Map<String, Object> item = (Map<String, Object>) o;
-            Object name = item.get("name");
-            Object label = item.get("label");
-            if (name != null) {
-              identifiers.add(name.toString());
-            }
-          }
-
-          // Build the layers individually by requesting describeCoverage for each identifier
-          for (String identifier : identifiers) {
-            String sburl =
-                serviceUrl
-                    + "?SERVICE=WCS&VERSION="
-                    + version
-                    + "&REQUEST=DescribeCoverage&COVERAGE="
-                    + identifier;
-
-            response = Unirest.get(sburl).asString();
-            if (response.isSuccess()) {
-              Map<?, ?> layer = U.fromXmlMap(response.getBody());
-              Map<?, ?> offering =
-                  Utils.Maps.get(layer, "CoverageDescription/CoverageOffering", Map.class);
-              // ...and then throw it away????
-
-              System.out.println("Retrieved layer description: " + offering);
-
-            } else {
-              Logging.INSTANCE.warn("Failed to retrieve layer description for: " + identifier);
-            }
-          }
-
-        } else {
-          // Process WCS 2.x capabilities
-          // Get coverage summaries from WCS 2.x capabilities
-          for (Object o :
-              Utils.Maps.get(
-                  capabilitiesType,
-                  "wcs:Capabilities/wcs:Contents/wcs:CoverageSummary",
-                  Collection.class)) {
-            Map<String, Object> item = (Map<String, Object>) o;
-            Object name = item.get(version.getMajor() >= 2 ? COVERAGE_ID : IDENTIFIER);
-            if (name != null) {
-              identifiers.add(name.toString());
-            }
-          }
-
-          for (Object o :
-              Utils.Maps.get(
-                  capabilitiesType,
-                  "wcs:Capabilities/wcs:Contents/wcs:CoverageSummary",
-                  Collection.class)) {
-
-            Map<String, Object> item = (Map<String, Object>) o;
-
-            Object name = item.get(version.getMajor() >= 2 ? COVERAGE_ID : IDENTIFIER);
-            Object bbox = item.get(WGS84_BOUNDING_BOX);
-
-            if (name instanceof String && bbox instanceof Map) {
-
-              WCSLayer layer = new WCSLayer(skipRefresh);
-
-              layer.name = name.toString();
-              double[] upperCorner =
-                  Utils.Numbers.doubleArrayFromString(
-                      ((Map<?, ?>) bbox).get(UPPER_CORNER).toString(), "\\s+");
-              double[] lowerCorner =
-                  Utils.Numbers.doubleArrayFromString(
-                      ((Map<?, ?>) bbox).get(LOWER_CORNER).toString(), "\\s+");
-              layer.wgs84envelope =
-                  Envelope.of(
-                      lowerCorner[0],
-                      upperCorner[0],
-                      lowerCorner[1],
-                      upperCorner[1],
-                      Projection.getLatLon());
-
-              layers.put(layer.name, layer);
-            }
-          }
+        var doc = org.integratedmodelling.geospatial.adapters.CatalogueHttp.xml(
+            new java.io.ByteArrayInputStream(content.getBytes(StandardCharsets.UTF_8)));
+        if (!doc.getLocalName().toLowerCase(Locale.ROOT).contains("capabilities"))
+          throw new IOException("Expected WCS capabilities");
+        if (!doc.getAttribute("version").isBlank()) this.version = Version.create(doc.getAttribute("version"));
+        boolean v10 = this.version.getMajor() == 1 && this.version.getMinor() == 0;
+        for (var entry : elements(doc, v10 ? "CoverageOfferingBrief" : "CoverageSummary")) {
+          String name = label(entry, v10 ? "name" : this.version.getMajor() == 2 ? "CoverageId" : "Identifier");
+          if (name.isBlank()) continue;
+          var layer = new WCSLayer(skipRefresh);
+          layer.name = name;
+          var bbox = first(entry, v10 ? "lonLatEnvelope" : "WGS84BoundingBox");
+          if (bbox != null) layer.wgs84envelope = corners(bbox, Projection.getLatLon(), false);
+          layers.put(name, layer);
+          identifiers.add(name);
         }
       } else {
         String errorMessage =
             "Cannot access content at "
                 + url
                 + ": "
-                + response.getStatus()
-                + " "
-                + response.getStatusText();
+                + response.statusCode();
         Logging.INSTANCE.error(errorMessage);
         errors.add(new KlabInternalErrorException(errorMessage));
       }
@@ -845,86 +579,75 @@ public class WCSServiceManager {
       north += delta;
     }
 
-    String s = null;
-
-    if (version.getMajor() == 1) {
-      if (version.getMinor() == 0) {
-
-        s =
-            serviceUrl
-                + "?service=WCS&version="
-                + version
-                + "&request=GetCoverage&coverage="
-                + layer.getRequestIdentifier()
-                + "&bbox="
-                + west
-                + ","
-                + south
-                + ","
-                + east
-                + ","
-                + north
-                + "&crs="
-                + projection.getCode()
-                + "&responseCRS="
-                + projection.getCode()
-                + "&width="
-                + xc
-                + "&height="
-                + yc
-                + "&format="
-                + "GeoTIFF";
-
-      } else {
-
-        // TODO WRONG!
-        s =
-            serviceUrl
-                + "?service=WCS&version="
-                + version
-                + "&request=GetCoverage&identifier="
-                + layer.getRequestIdentifier()
-                + "&boundingbox="
-                + west
-                + ","
-                + south
-                + ","
-                + east
-                + ","
-                + north
-                + ","
-                + projection.getCode()
-                + "&responseCRS="
-                + projection.getCode()
-                + "&width="
-                + xc
-                + "&height="
-                + yc
-                + "&format="
-                + "GeoTIFF";
-      }
-    } else if (version.getMajor() == 2) {
-      // TODO
-      // http://194.66.252.155/cgi-bin/BGS_EMODnet_bathymetry/ows?service=WCS&version=2.0.1&request=GetCoverage&CoverageId=BGS_EMODNET_AegeanLevantineSeas-MCol&format=image/png&subset=lat%2834.53627,38.88686%29&subset=long%2825.43366,31.32234%29&
-      // http://194.66.252.155/cgi-bin/BGS_EMODnet_bathymetry/ows?service=WCS&version=2.0.1&request=GetCoverage&CoverageId=BGS_EMODNET_AegeanLevantineSeas-MCol&format=image/png&subset=lat,http://www.opengis.net/def/crs/EPSG/0/4326%2834.53627,38.88686%29&subset=long,http://www.opengis.net/def/crs/EPSG/0/4326%2825.43366,31.32234%29&
+    var params = new LinkedHashMap<String,String>();
+    params.put("service", "WCS"); params.put("version", version.toString()); params.put("request", "GetCoverage");
+    if (version.getMajor() == 2) {
+      layer.describeCoverage();
+      if (layer.xAxis == null || layer.yAxis == null)
+        throw new IllegalArgumentException("WCS 2 coverage description has no horizontal axis labels for " + layer.name);
+      var nativeBounds = envelope.transform(layer.originalProjection, true);
+      params.put("coverageId", layer.getIdentifier()); params.put("format", "image/tiff");
+      var uri = org.integratedmodelling.geospatial.adapters.CatalogueHttp.query(URI.create(serviceUrl), params);
+      String subsets = "&subset=" + subset(layer.xAxis, nativeBounds.getMinX(), nativeBounds.getMaxX())
+          + "&subset=" + subset(layer.yAxis, nativeBounds.getMinY(), nativeBounds.getMaxY());
+      return Utils.URLs.newURL(uri + subsets);
+    }
+    if (version.getMajor() != 1) throw new IllegalArgumentException("Unsupported WCS version " + version);
+    String bbox = west + "," + south + "," + east + "," + north;
+    if (version.getMinor() == 0) {
+      params.put("coverage", layer.getRequestIdentifier()); params.put("bbox", bbox); params.put("crs", projection.getCode());
+      params.put("response_crs", projection.getCode()); params.put("width", Integer.toString(xc)); params.put("height", Integer.toString(yc));
+      params.put("format", "GeoTIFF");
     } else {
-      throw new KlabUnimplementedException("WCS version " + version + " is not supported");
+      var geographic = envelope.transform(Projection.getLatLon(), true);
+      params.put("identifier", layer.getRequestIdentifier());
+      params.put("boundingbox", geographic.getMinX()+","+geographic.getMinY()+","+geographic.getMaxX()+","+geographic.getMaxY()
+          +",urn:ogc:def:crs:OGC::CRS84");
+      params.put("format", "image/tiff");
     }
+    return Utils.URLs.newURL(org.integratedmodelling.geospatial.adapters.CatalogueHttp.query(URI.create(serviceUrl), params).toString());
+  }
 
-    /*
-     * ACHTUNG this is a 2.0 only request
-     */
-    if (interpolation != null) {
-      s += "&interpolation=" + interpolation.field;
+  private static String subset(String axis, double low, double high) {
+    return org.integratedmodelling.geospatial.adapters.CatalogueHttp.quote(axis + "(" + low + "," + high + ")");
+  }
+
+  private static List<org.w3c.dom.Element> elements(org.w3c.dom.Element root, String tag) {
+    var nodes = root.getElementsByTagNameNS("*", tag);
+    var values = new ArrayList<org.w3c.dom.Element>(nodes.getLength());
+    for (int i = 0; i < nodes.getLength(); i++) values.add((org.w3c.dom.Element)nodes.item(i));
+    return values;
+  }
+
+  private static org.w3c.dom.Element first(org.w3c.dom.Element root, String tag) {
+    return (org.w3c.dom.Element) root.getElementsByTagNameNS("*", tag).item(0);
+  }
+
+  private static String label(org.w3c.dom.Element root, String tag) {
+    var node = first(root, tag);
+    return node == null ? "" : node.getTextContent().trim();
+  }
+
+  private static boolean northAxis(String label) {
+    String value = label.toLowerCase(Locale.ROOT);
+    return value.equals("y") || value.equals("n") || value.startsWith("lat") || value.startsWith("north");
+  }
+
+  private static double[] numbers(String text) {
+    return Arrays.stream(text.trim().split("[,\\s]+")).mapToDouble(Double::parseDouble).toArray();
+  }
+
+  private static Envelope corners(org.w3c.dom.Element node, Projection projection, boolean swap) {
+    String lo = label(node, "lowerCorner"), hi = label(node, "upperCorner");
+    if (lo.isBlank()) { lo = label(node, "LowerCorner"); hi = label(node, "UpperCorner"); }
+    if (lo.isBlank()) {
+      var points = elements(node, "pos");
+      if (points.size() < 2) return null;
+      lo = points.get(0).getTextContent(); hi = points.get(1).getTextContent();
     }
-
-    try {
-      url = new URL(s);
-    } catch (MalformedURLException e) {
-      throw new KlabInternalErrorException(e);
-    }
-
-    return url;
+    var lower = numbers(lo); var upper = numbers(hi);
+    int x = swap ? 1 : 0, y = 1 - x;
+    return Envelope.of(lower[x], upper[x], lower[y], upper[y], projection);
   }
 
   public boolean containsIdentifier(String string) {

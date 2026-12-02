@@ -1,244 +1,148 @@
 package org.integratedmodelling.geospatial.adapters;
 
-import java.io.File;
-import java.net.URL;
-import java.util.ArrayList;
-import java.util.List;
-import java.util.Set;
-import org.geotools.api.coverage.grid.GridCoverage;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.io.*;
+import java.net.*;
+import java.nio.file.*;
+import java.util.*;
+import org.geotools.coverage.grid.GridCoverage2D;
+import org.geotools.referencing.CRS;
+import org.hortonmachine.gears.io.stac.HMStacAsset;
+import org.hortonmachine.gears.io.stac.assets.IHMStacAssetRasterHandler;
+import org.hortonmachine.gears.utils.RegionMap;
 import org.integratedmodelling.geospatial.adapters.raster.RasterEncoder;
-import org.integratedmodelling.geospatial.adapters.stac.StacResource;
+import org.integratedmodelling.geospatial.utils.Geotools;
 import org.integratedmodelling.klab.api.collections.Parameters;
-import org.integratedmodelling.klab.api.data.Data;
-import org.integratedmodelling.klab.api.data.Storage;
-import org.integratedmodelling.klab.api.data.Version;
-import org.integratedmodelling.klab.api.exceptions.KlabException;
+import org.integratedmodelling.klab.api.data.*;
 import org.integratedmodelling.klab.api.geometry.Geometry;
-import org.integratedmodelling.klab.api.knowledge.*;
+import org.integratedmodelling.klab.api.knowledge.Artifact;
+import org.integratedmodelling.klab.api.knowledge.Observable;
+import org.integratedmodelling.klab.api.knowledge.Resource;
+import org.integratedmodelling.klab.api.knowledge.Urn;
 import org.integratedmodelling.klab.api.knowledge.observation.scale.Scale;
-import org.integratedmodelling.klab.api.scope.ContextScope;
-import org.integratedmodelling.klab.api.scope.SessionScope;
-import org.integratedmodelling.klab.api.services.resources.adapters.Parameter;
-import org.integratedmodelling.klab.api.services.resources.adapters.ResourceAdapter;
+import org.integratedmodelling.klab.api.scope.*;
+import org.integratedmodelling.klab.api.services.resources.adapters.*;
 import org.integratedmodelling.klab.api.services.runtime.Notification;
 import org.integratedmodelling.klab.api.services.runtime.extension.KlabFunction;
 
-/**
- * STAC is service-bound, so it can be embedded in a runtime.
- *
- * @author Ferd
- */
-@ResourceAdapter(
-    name = "stac",
-    description =
-        """
-           STAC is a standard for sharing geospatial data and metadata, enabling interoperability between
-           different systems and services.
-       """,
-    version = Version.CURRENT,
-    embeddable = true,
-    fillCurve = Data.FillCurve.D2_XY,
-    minSizeForSplitting =
-        1000000L, // TODO for now; could become configurable through runtime properties
-    parameters = {
-      @Parameter(
-          name = "collection",
-          type = Artifact.Type.URL,
-          description =
-              "The URL pointing to the STAC collection file that contains the resource dataset."),
-      @Parameter(
-          name = "asset",
-          type = Artifact.Type.TEXT,
-          optional = true,
-          description =
-              "The asset that is going to be retrieved from the items. Left it blank when the information is stored in the feature."),
-      @Parameter(
-          name = "band",
-          type = Artifact.Type.NUMBER,
-          optional = true,
-          description = "For multiband rasters, this indicates the band to be retrieved."),
+@ResourceAdapter(name = "stac", version = Version.CURRENT, embeddable = true, minSizeForSplitting = 1000000L,
+    fillCurve = Data.FillCurve.D2_XY, parameters = {
+      @Parameter(name = "collection", type = Artifact.Type.URL, description = "STAC collection or catalogue URL"),
+      @Parameter(name = "asset", type = Artifact.Type.TEXT, optional = true, description = "Asset ID or band name; omit for item footprints"),
+      @Parameter(name = "band", type = Artifact.Type.NUMBER, optional = true, urnParameter = true, description = "Zero-based raster band"),
+      @Parameter(name = "s3Endpoint", type = Artifact.Type.TEXT, optional = true, description = "HTTP prefix for s3 bucket/key addressing")
     })
 public class StacAdapter {
-
-  private static final Set<String> SUPPORTED_RASTER_MEDIA_TYPE =
-      Set.of(
-          "image/tiff;application=geotiff",
-          "image/vnd.stac.geotiff",
-          "image/tiff;application=geotiff;profile=cloud-optimized",
-          "image/vnd.stac.geotiff;profile=cloud-optimized",
-          "image/vnd.stac.geotiff;cloud-optimized=true");
-
-  private static final Set<String> SUPPORTED_VECTOR_MEDIA_TYPE = Set.of("application/geo+json");
-
-  public StacAdapter() {}
-
-  @ResourceAdapter.Encoder
-  public void encode(
-      Resource resource,
-      Urn urn,
-      @KlabFunction.Output Storage.DoubleScanner builder,
-      Geometry geometry,
-      Observable observable,
-      ContextScope scope) {
-
-    System.setProperty("org.geotools.referencing.forceXY", "true");
-
-    var collection =
-        new StacResource.Collection(resource.getParameters().get("collection", String.class));
-    var assetId = resource.getParameters().get("asset", String.class);
-    var band = resource.getParameters().get("band", Integer.class);
-    var scale = Scale.create(geometry);
-    var time = scale.getTime();
-    var space = scale.getSpace();
-    GridCoverage coverage = null;
-    try {
-      coverage = collection.getCoverage(space, time, assetId, band, scope);
-    } catch (Exception e) {
-      e.printStackTrace();
-      scope.error(
-          e instanceof KlabException ? e.getMessage() : "Cannot encode STAC resource",
-          Notification.Outcome.Failure);
-      return;
-    }
-
-    RasterEncoder.INSTANCE.encodeFromCoverage(
-        resource, Parameters.create(urn.getParameters()), coverage, geometry, builder, scope);
-  }
-
   @ResourceAdapter.Type
   public Artifact.Type getType(Resource resource) {
     var asset = resource.getParameters().get("asset", String.class);
-    if (asset == null) {
-      // no asset = we just want the items' geometry and properties.
-      return Artifact.Type.OBJECT;
+    if (asset == null || asset.isBlank()) return Artifact.Type.OBJECT;
+    try { return new StacCatalog(resource.getParameters().get("collection", String.class), null).type(asset); }
+    catch (Exception failure) { throw new IllegalArgumentException("Cannot classify STAC asset " + asset, failure); }
+  }
+
+  @ResourceAdapter.Validator(phase = ResourceAdapter.Validator.LifecyclePhase.LocalImport)
+  public Notification validate(Resource resource) {
+    try {
+      var catalog = new StacCatalog(resource.getParameters().get("collection", String.class), null);
+      catalog.type(resource.getParameters().get("asset", String.class));
+      return Notification.info("STAC collection available", Notification.Outcome.Success);
+    } catch (Exception error) { return Notification.error(error.getMessage()); }
+  }
+
+  @ResourceAdapter.Encoder
+  public void encode(Resource resource, Urn urn, Data.Builder objects, @KlabFunction.Output Storage.DoubleScanner numbers,
+      Geometry geometry, Observable observable, ContextScope scope) throws Exception {
+    var catalogue = new StacCatalog(resource.getParameters().get("collection", String.class), geometry);
+    String key = resource.getParameters().get("asset", String.class);
+    boolean footprints = key == null || key.isBlank();
+    var items = catalogue.items();
+    if (numbers == null) {
+      var writer = new FeatureWriter(objects, observable, geometry, scope, resource.getUrn());
+      for (var item : items) {
+        if (footprints) writer.write(item.json(), item.json().path("collection").asText());
+        else {
+          var asset = item.asset(key);
+          if (asset == null) continue;
+          if (asset.type() != Artifact.Type.OBJECT) throw new IOException("Expected a vector STAC asset: " + key);
+          var document = CatalogueHttp.json(resolve(asset.uri(), resource), null);
+          for (var feature : FeatureWriter.features(document)) writer.write(feature, item.key() + "/" + key);
+        }
+      }
+      return;
     }
-    // TODO check the asset types - for now assume it's numbers through geotiffs or other; later we
-    //  may differentiate using further configuration.
-    return Artifact.Type.NUMBER;
+    if (footprints) throw new IllegalArgumentException("Item footprints require an object observation");
+    var overrides = Parameters.<String>create(urn.getParameters());
+    var options = RasterEncoder.parameters(resource, overrides);
+    var mosaic = new RasterEncoder.Mosaic(geometry);
+    for (var item : items) {
+      var asset = item.asset(key);
+      if (asset == null) continue;
+      if (asset.type() != Artifact.Type.NUMBER) throw new IOException("Expected a raster STAC asset: " + key);
+      var params = Parameters.<String>create(overrides);
+      if (asset.band() >= 0 && !options.containsKey("band") && !options.containsKey("bandmixer")) params.put("band", asset.band());
+      var bands = asset.data().has("bands") ? asset.data().path("bands") : asset.data().path("raster:bands");
+      readRaster(asset, resource, geometry, image -> mosaic.add(image, resource, params, n -> {
+        var nodata = bands.path(n).get("nodata");
+        return nodata != null && nodata.isNumber() ? new double[]{nodata.asDouble()} : new double[0];
+      }));
+    }
+    mosaic.write(resource, overrides, numbers);
+  }
+
+  /** Source-compatible numeric entry point for embedded callers. */
+  public void encode(Resource resource, Urn urn, Storage.DoubleScanner numbers, Geometry geometry,
+      Observable observable, ContextScope scope) throws Exception {
+    encode(resource, urn, null, numbers, geometry, observable, scope);
+  }
+
+  private static URI resolve(URI href, Resource resource) {
+    if (!"s3".equalsIgnoreCase(href.getScheme())) return href;
+    String endpoint = resource.getParameters().get("s3Endpoint", String.class);
+    if (endpoint == null) {
+      for (String region : List.of("waw4-1","waw3-1"))
+        if (href.toString().contains(region)) endpoint = "https://s3." + region + ".cloudferro.com/swift/v1";
+    }
+    return endpoint == null ? href : URI.create(endpoint.replaceAll("/+$", "") + "/" + href.getAuthority() + href.getRawPath());
+  }
+
+  private static void readRaster(StacCatalog.Asset asset, Resource resource, Geometry geometry,
+      java.util.function.Consumer<GridCoverage2D> use) throws Exception {
+    URI uri = resolve(asset.uri(), resource);
+    var data = (ObjectNode) asset.data().deepCopy();
+    data.put("href", uri.toString());
+    String type = data.path("type").asText("").toLowerCase(Locale.ROOT);
+    if (type.contains("cloud-optimized") || type.contains("cog") || "s3".equalsIgnoreCase(uri.getScheme())) {
+      var reader = new HMStacAsset(asset.id(), data).getHandler();
+      if (!(reader instanceof IHMStacAssetRasterHandler raster)) throw new IOException("No HM raster reader for " + asset.id());
+      var properties = asset.item().json().path("properties");
+      String crs = data.path("proj:code").asText(properties.path("proj:code").asText(""));
+      if (crs.isBlank()) {
+        int epsg = data.path("proj:epsg").asInt(properties.path("proj:epsg").asInt(0));
+        if (epsg > 0) crs = "EPSG:" + epsg;
+      }
+      RegionMap window = null;
+      if (!crs.isBlank()) {
+        var request = Geotools.checkEnvelope(Scale.create(geometry).getSpace().getEnvelope()).transform(CRS.decode(crs, true), true);
+        var shape = geometry.dimension(Geometry.Dimension.Type.SPACE).getShape();
+        window = RegionMap.fromEnvelopeAndGrid(request, Math.toIntExact(shape.get(0)), Math.toIntExact(shape.get(1)));
+      }
+      var coverage = raster.readRaster(window);
+      try { use.accept(coverage); } finally { RasterEncoder.dispose(coverage); }
+    } else {
+      var temporary = Files.createTempFile("klab-stac-", ".tif");
+      try {
+        try (var stream = CatalogueHttp.open(uri, null); var file = Files.newOutputStream(temporary)) {
+          stream.transferTo(file);
+        }
+        RasterEncoder.INSTANCE.withFileCoverage(temporary.toFile(), image -> { use.accept(image); return null; });
+      } finally { Files.deleteIfExists(temporary); }
+    }
   }
 
   @ResourceAdapter.BatchIngestor
-  public List<Resource> importBatchLegacy(File zipOrFolder, SessionScope scope) {
-    var ret = new ArrayList<Resource>();
-    return ret;
+  public List<Resource> importCatalog(URL url, SessionScope scope) throws Exception {
+    var catalog = new StacCatalog(url.toString(), null);
+    return catalog.resources();
   }
-
-  @ResourceAdapter.BatchIngestor
-  public List<Resource> importCatalog(URL catalogUrl, SessionScope scope) {
-    var ret = new ArrayList<Resource>();
-    return ret;
-  }
-
-  //  /**
-  //   * STAC may provide all sorts of things, so the decision needs to look at the entire resource
-  //   * parameterization.
-  //   *
-  //   * @param collection URL of the collection
-  //   * @param assetId ID of the asset
-  //   *
-  //   * FIXME two String parameters will never match properly, needs the Resource here
-  //   *
-  //   * @return
-  //   */
-  //  @ResourceAdapter.Type
-  //  public static Artifact.Type getType(String collection, String assetId) {
-  //    return Artifact.Type.NUMBER;
-  //  }
-
-  // no import
-  //  @ResourceAdapter.Validator(phase = ResourceAdapter.Validator.LifecyclePhase.LocalImport)
-  //  public boolean validateLocalImport(String collectionUrl) {
-  //    var collection = new StacResource.Collection(collectionUrl);
-  //    // For now we validate that it is a proper STAC collection
-  //    return collection.isValid();
-  //  }
-
-  // not needed - we don't import STAC resources directly
-  //  @Importer(
-  //      schema = "stac.import",
-  //      knowledgeClass = KlabAsset.KnowledgeClass.RESOURCE,
-  //      description = "Imports a STAC resource",
-  //      properties = {
-  //        @KlabFunction.Argument(
-  //            name = "collection",
-  //            type = Artifact.Type.URL,
-  //            description = "URL of the collection."),
-  //        @KlabFunction.Argument(
-  //            name = "asset",
-  //            type = Artifact.Type.TEXT,
-  //            optional = true,
-  //            description = "Asset ID."),
-  //        @KlabFunction.Argument(
-  //            name = "band",
-  //            type = Artifact.Type.NUMBER,
-  //            optional = true,
-  //            description = "Raster band."),
-  //      })
-  //  public static Resource importSTAC(Parameters<String> properties) {
-  //    var collectionUrl = properties.get("collection", String.class);
-  //    var assetId = properties.get("asset", String.class);
-  //    var collection = new StacResource.Collection(collectionUrl);
-  //    var urn = collectionUrl.substring(collection.getId().lastIndexOf("/") + 1) + "-" + assetId;
-  //
-  //    var builder =
-  //        Resource.builder(urn)
-  //            .withServiceId("geospatial")
-  //            .withParameters(properties)
-  //            .withAdapterType("stac")
-  //            .withType(
-  //                getType(
-  //                    collectionUrl,
-  //                    assetId)); // We need to know if it is a raster or a vector or whatever
-  //
-  //    // TODO add more metadata
-  //    builder
-  //        .withMetadata(Metadata.IM_KEYWORDS, collection.getKeywords())
-  //        .withMetadata(Metadata.DC_NAME, collection.getTitle())
-  //        .withMetadata("DOI", collection.getDoi())
-  //        .withMetadata("license", collection.getLicense());
-  //
-  //    var collectionId = collection.getId();
-  //
-  //    var catalog = collection.getCatalog();
-  //    HMStacManager manager = new HMStacManager(catalog.getUrl(), null);
-  //
-  //    builder.withGeometry(readGeometry(collection.getData()));
-  //    if (false) { // Manage the errors
-  //      ResourceSet.empty(Notification.error("Cannot import the given STAC resource"));
-  //    }
-  //    return builder.build();
-  //  }
-
-  //  public static Geometry readGeometry(JSONObject collection) {
-  //    GeometryBuilder gBuilder = Geometry.builder();
-  //
-  //    JSONObject extent = collection.getJSONObject("extent");
-  //    var bbox = extent.getJSONObject("spatial").getJSONArray("bbox").getJSONArray(0).toList();
-  //    gBuilder
-  //        .space()
-  //        .boundingBox(
-  //            Double.parseDouble(bbox.get(0).toString()),
-  //            Double.parseDouble(bbox.get(1).toString()),
-  //            Double.parseDouble(bbox.get(2).toString()),
-  //            Double.parseDouble(bbox.get(3).toString()));
-  //
-  //    var interval =
-  //        extent.getJSONObject("temporal").getJSONArray("interval").getJSONArray(0).toList();
-  //    if (interval.get(0) != null) {
-  //      gBuilder.time().start(Instant.parse(interval.get(0).toString()).toEpochMilli());
-  //    }
-  //    if (interval.size() > 1 && interval.get(1) != null) {
-  //      gBuilder.time().end(Instant.parse(interval.get(1).toString()).toEpochMilli());
-  //    }
-  //
-  //    // TODO find non-ad-hoc cases
-  //    if (collection.getString("id").equals("slovak_SK_v5_reference-points_EUNIS2012")) {
-  //      return gBuilder
-  //          .build()
-  //          .withProjection(Projection.DEFAULT_PROJECTION_CODE)
-  //          .withTimeType("logical");
-  //    }
-  //    return
-  // gBuilder.build().withProjection(Projection.DEFAULT_PROJECTION_CODE).withTimeType("grid");
-  //  }
 }

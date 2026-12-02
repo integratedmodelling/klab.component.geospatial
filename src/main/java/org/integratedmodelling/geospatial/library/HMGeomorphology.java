@@ -1,74 +1,103 @@
 package org.integratedmodelling.geospatial.library;
 
-import org.integratedmodelling.klab.api.data.Data;
-import org.integratedmodelling.klab.api.data.Storage;
-import org.integratedmodelling.klab.api.data.mediation.NumericRange;
-import org.integratedmodelling.klab.api.knowledge.Artifact.Type;
-import org.integratedmodelling.klab.api.knowledge.observation.scale.Scale;
-import org.integratedmodelling.klab.api.lang.ServiceCall;
+import java.util.List;
+import java.util.concurrent.CancellationException;
+import org.geotools.coverage.grid.GridCoverage2D;
+import org.hortonmachine.gears.libs.monitor.DummyProgressMonitor;
+import org.integratedmodelling.geospatial.utils.Geotools;
+import org.integratedmodelling.klab.api.data.*;
+import org.integratedmodelling.klab.api.digitaltwin.Scheduler;
+import org.integratedmodelling.klab.api.knowledge.Artifact;
+import org.integratedmodelling.klab.api.knowledge.observation.Observation;
+import org.integratedmodelling.klab.api.scope.ContextScope;
 import org.integratedmodelling.klab.api.services.runtime.extension.KlabFunction;
 import org.integratedmodelling.klab.api.services.runtime.extension.Library;
 
-// TODO provide implementations for the entire HortonMachine :)
-@Library(
-    name = "hm.geomorphology",
-    description =
-        """
-        Contextualizers that ....""")
-public class HMGeomorphology {
+/** Explicit model write-back. Runtime owns the output transaction and dependencies. */
+@Library(name = "hm.geomorphology", description = "Whole-grid HortonMachine hydrology contextualizers")
+public final class HMGeomorphology {
+  private HMGeomorphology() {}
 
+  // HMVersion in the published 0.11.3 JAR still describes an older release.
+  private static final String HM_VERSION = artifactVersion();
 
-  // FIXME this only as an example
-  @KlabFunction(
-      name = "slope",
-      description =
-          """
-            Generate fractal surfaces within a user-defined range \
-            and with a configurable degree of smoothness, apt to simulating several terrain patterns such as \
-            elevation or slope. As the generator works in RAM, this should not be used on very large grids.""",
-      geometry = "S2",
-      type = Type.NUMBER,
-      split = 1,
-      fillCurve = Data.FillCurve.D2_XY,
-      parameters = {
-        @KlabFunction.Argument(
-            name = "range",
-            type = Type.RANGE,
-            description = "The min-max range of the values produced. Default is 0 to 4000",
-            optional = true),
-        @KlabFunction.Argument(
-            name = "detail",
-            type = Type.NUMBER,
-            description =
-                "Controls the amount of detail in the generated structure. Default is 8, "
-                    + "appropriate for geographical elevation",
-            optional = true),
-        @KlabFunction.Argument(
-            name = "roughness",
-            type = Type.NUMBER,
-            description =
-                "Controls the roughness of the generated terrain. Default is 0.55, "
-                    + "appropriate"
-                    + " for geographical elevation",
-            optional = true)
-      })
-  public void generateTerrain(Storage.DoubleScanner storage, Scale scale, ServiceCall call) {
-
-    var range = call.getParameters().get("range", NumericRange.create(0., 4000., false, false));
-    var xy = scale.getSpace().getShape();
-    var xx = xy.get(0);
-    var yy = xy.get(1);
-
-    // this scale has every dimension localized except space
-    //      var spaceScale = scale.at(subscale);
-    // choose the fill curve that best represents the problem
-    double dx = 1.0 / (double) xx;
-    double dy = 1.0 / (double) yy;
-
-    for (int x = 0; x < xx; x++) {
-      for (int y = 0; y < yy; y++) {
-        //          filler.add(terrain.getAltitude(x * dx, y * dy));
-      }
+  private static String artifactVersion() {
+    var path = "/META-INF/maven/org.hortonmachine/hm-hmachine/pom.properties";
+    try (var stream = org.hortonmachine.hmachine.modules.demmanipulation.pitfiller.OmsPitfiller.class.getResourceAsStream(path)) {
+      if (stream == null) throw new IllegalStateException("Missing HMachine artifact metadata");
+      var artifact = new java.util.Properties();
+      artifact.load(stream);
+      return java.util.Objects.requireNonNull(artifact.getProperty("version"), "Missing HMachine artifact version");
+    } catch (java.io.IOException e) {
+      throw new java.io.UncheckedIOException("Cannot read HMachine artifact version", e);
     }
+  }
+
+  @KlabFunction(name = "pitfill", description = HMDescriptors.PITFILL,
+      geometry = "S2", type = Artifact.Type.NUMBER, split = 1, fillCurve = Data.FillCurve.D2_XY)
+  public static void pitfill(@KlabFunction.Input(name = "elevation") Observation elevation,
+      @KlabFunction.Output Storage.DoubleScanner output, Observation target, Data.Builder builder, ContextScope scope,
+      Scheduler.Event event) throws Exception {
+    var monitor = monitor(scope);
+    try (var source = HMSnapshot.read(elevation, scope, event, monitor::isCanceled)) {
+      write("OmsPitfiller", HMHydrology.pitfill(source.image(), monitor), source.unit(), List.of(source),
+          output, target, builder, scope);
+    }
+  }
+
+  @KlabFunction(name = "flowdirections", description = HMDescriptors.FLOWDIRECTIONS,
+      geometry = "S2", type = Artifact.Type.NUMBER, split = 1, fillCurve = Data.FillCurve.D2_XY)
+  public static void flowdirections(@KlabFunction.Input(name = "pit") Observation pit,
+      @KlabFunction.Output Storage.DoubleScanner output, Observation target, Data.Builder builder, ContextScope scope,
+      Scheduler.Event event) throws Exception {
+    var monitor = monitor(scope);
+    try (var source = HMSnapshot.read(pit, scope, event, monitor::isCanceled)) {
+      write("OmsFlowDirections", HMHydrology.flow(source.image(), monitor), "1", List.of(source),
+          output, target, builder, scope);
+    }
+  }
+
+  @KlabFunction(name = "slope", description = HMDescriptors.SLOPE,
+      geometry = "S2", type = Artifact.Type.NUMBER, split = 1, fillCurve = Data.FillCurve.D2_XY)
+  public static void slope(@KlabFunction.Input(name = "pit") Observation pit, @KlabFunction.Input(name = "flow") Observation flow,
+      @KlabFunction.Output Storage.DoubleScanner output, Observation target, Data.Builder builder, ContextScope scope,
+      Scheduler.Event event) throws Exception {
+    var monitor = monitor(scope);
+    try (var dem = HMSnapshot.read(pit, scope, event, monitor::isCanceled);
+         var direction = HMSnapshot.read(flow, scope, event, monitor::isCanceled)) {
+      write("OmsSlope", HMHydrology.slope(dem.image(), direction.image(), dem.unit(), monitor), "1",
+          List.of(dem, direction), output, target, builder, scope);
+    }
+  }
+
+  private static DummyProgressMonitor monitor(ContextScope scope) {
+    return new DummyProgressMonitor() {
+      @Override public boolean isCanceled() { return scope.isInterrupted() || Thread.currentThread().isInterrupted(); }
+      @Override public void worked(int units) { if (isCanceled()) throw new CancellationException(); }
+    };
+  }
+
+  private static void write(String module, GridCoverage2D image, String unit, List<HMSnapshot> inputs,
+      Storage.DoubleScanner output,
+      Observation target, Data.Builder builder, ContextScope scope) {
+    if (image == null) {
+      if (scope.isInterrupted() || Thread.currentThread().isInterrupted()) throw new CancellationException();
+      throw new IllegalStateException(module + " produced no coverage");
+    }
+    try {
+      var targetUnit = target.getObservable().getUnit();
+      String requested = targetUnit == null ? "" : targetUnit.toString();
+      if (!requested.equals(unit) && !(requested.isEmpty() && unit.equals("1")))
+        throw new IllegalArgumentException(module + " produces " + unit + " but the target requires " + requested);
+      Geotools.coverageToState(target, image, output, null, xy -> {
+        if (scope.isInterrupted() || Thread.currentThread().isInterrupted()) throw new CancellationException();
+        return true;
+      }, scope);
+      builder.activityMetadata("hm:module", module);
+      builder.activityMetadata("hm:version", HM_VERSION);
+      builder.activityMetadata("hm:sources", inputs.stream().map(input -> input.source().getUrn()).toList());
+      builder.activityMetadata("hm:source-revisions", inputs.stream().map(HMSnapshot::revision).toList());
+      builder.activityMetadata("hm:unit", unit);
+    } finally { image.dispose(true); }
   }
 }
