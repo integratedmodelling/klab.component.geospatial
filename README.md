@@ -20,6 +20,15 @@ Build against the matching `klab-services` checkout. Install the component archi
 </dependency>
 ```
 
+## Observation GeoTIFFs
+
+The Runtime's `image/tiff;application=geotiff` exporter writes one observation band.
+When the observable has a measurement unit, GDAL and Rasterio can read it from
+the file as the band unit. Missing and unvisited samples use declared NaN
+NoData. A masked read preserves valid zero and negative values. Unitless
+observations omit the band unit, and keyed observations retain their category
+labels in the TIFF image description.
+
 ## Usage
 
 ```kactors
@@ -59,7 +68,7 @@ Models can bind named observation inputs to `hm.geomorphology.pitfill` (elevatio
 | GeoJSON | Import a Feature or FeatureCollection with WGS 84 longitude/latitude coordinates. Named properties and feature identities travel with each child. |
 | STAC | Set `collection` to an Item, static catalogue, collection or search-enabled catalogue. Omit `asset` for Item footprints, or name a GeoJSON or TIFF asset. Time and spatial support constrain the search. Raster overlap follows acquisition time and Item ID, with the newest valid sample winning. `s3Endpoint` selects a compatible gateway. |
 
-The inventory covers 285 executable OMS classes in the two published source archives. For pending modules it lists any declared units, raster input ports, explicit band accesses, grid operations, array or raster allocations and named neighborhood calls found in the class or its parents. Working-set bounds, alignment requirements and halo sizes need scientific review before exposing those modules. The seven reviewed rows give the actual actor contracts. [Module inventory](docs/HORTONMACHINE_MODULES.tsv) · [Reviewed bindings](tools/hm-reviewed.tsv)
+The inventory covers 285 executable OMS classes in the two published source archives. For pending modules it lists any declared units, raster input ports, explicit band accesses, grid operations, array or raster allocations and named neighborhood calls found in the class or its parents. Working-set bounds, alignment requirements and halo sizes need scientific review before exposing those modules. The seven reviewed rows give the actual actor contracts. [Module inventory](docs/HORTONMACHINE_MODULES.tsv) Â· [Reviewed bindings](tools/hm-reviewed.tsv)
 
 ## Development
 
@@ -101,7 +110,7 @@ This project is licensed under the GNU Affero General Public License (AGPL) vers
 - **Ferdinando Villa** - Lead Developer
     - Email: ferdinando.villa@bc3research.org
     - Organization: Basque Centre for Climate Change (BC3); IKERBASQUE
-- **Iñigo Cobian** - Lead Developer
+- **IÃ±igo Cobian** - Lead Developer
   - Email: inigo.cobian@bc3research.org
   - Organization: Basque Centre for Climate Change (BC3)
 

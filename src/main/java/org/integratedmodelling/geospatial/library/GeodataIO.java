@@ -24,7 +24,6 @@ import org.geotools.api.style.Style;
 import org.geotools.coverage.grid.GridCoverage2D;
 import org.geotools.data.shapefile.dbf.DbaseFileHeader;
 import org.geotools.data.shapefile.dbf.DbaseFileWriter;
-import org.geotools.gce.geotiff.GeoTiffWriter;
 import org.geotools.map.GridCoverageLayer;
 import org.geotools.map.MapContent;
 import org.geotools.renderer.lite.StreamingRenderer;
@@ -444,19 +443,16 @@ public class GeodataIO {
     if (format.equalsIgnoreCase("tiff")) {
       try {
         File rasterFile = Utils.Files.changeExtension(out, "tiff");
-        GeoTiffWriter writer = new GeoTiffWriter(rasterFile);
-        try {
-          writer.setMetadataValue(Integer.toString(BaselineTIFFTagSet.TAG_SOFTWARE), "k.LAB (www.integratedmodelling.org)");
-          if (key != null) {
-            var labels = new java.util.LinkedHashMap<Integer,String>();
-            for (var entry : key.getAllValues()) labels.put(entry.getFirst(), entry.getSecond());
-            writer.setMetadataValue(Integer.toString(BaselineTIFFTagSet.TAG_IMAGE_DESCRIPTION),
-                GEOJSON_MAPPER.writeValueAsString(Map.of("categories", labels)));
-          }
-          writer.write(coverage, null);
-        } finally {
-          writer.dispose();
+        var tags = new java.util.LinkedHashMap<String, String>();
+        tags.put(Integer.toString(BaselineTIFFTagSet.TAG_SOFTWARE), "k.LAB (www.integratedmodelling.org)");
+        if (key != null) {
+          var labels = new java.util.LinkedHashMap<Integer,String>();
+          for (var entry : key.getAllValues()) labels.put(entry.getFirst(), entry.getSecond());
+          tags.put(Integer.toString(BaselineTIFFTagSet.TAG_IMAGE_DESCRIPTION),
+              GEOJSON_MAPPER.writeValueAsString(Map.of("categories", labels)));
         }
+        var unit = observation.getObservable().getUnit();
+        ObservationGeoTiff.write(rasterFile, coverage, tags, unit == null ? null : unit.toString());
 
         if (dir != null && addStyle) {
           if (!doNotZip) {
