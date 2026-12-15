@@ -50,6 +50,8 @@ class StacParityTest {
         } else if (path.equals("/collection.json")) {
           response = """
               {"type":"Collection","id":"fixture",
+               "assets":{"overview":{"type":"image/tiff","href":"overview.tif",
+                 "roles":["overview"],"bands":[{"name":"numeric"}]}},
                "item_assets":{"numeric":{"type":"image/tiff"},"class":{"type":"image/tiff",
                    "file:values":[{"values":[2,4],"summary":"Forest"}],
                    "raster:bands":[{"classification:classes":[{"value":7,"name":"Water"}]}]}},
@@ -85,6 +87,8 @@ class StacParityTest {
       var resource = Resource.builder(baseUrn.getUrn()).withAdapterType("stac")
           .withParameter("collection", endpoint).withParameter("asset", "numeric")
           .withParameter("nodata", 255).withParameter("aggregation", "sum").build();
+      assertEquals(org.integratedmodelling.klab.api.services.runtime.Notification.Level.Info,
+          new StacAdapter().validate(resource).getLevel());
       var scope = mock(ContextScope.class);
       var observable = PublicAdaptersIT.individual();
       for (var entry : Map.of("substitute", new double[]{4, 7, 9, Double.NaN},

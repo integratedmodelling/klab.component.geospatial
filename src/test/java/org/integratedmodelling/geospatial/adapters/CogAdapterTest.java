@@ -7,11 +7,14 @@ import com.sun.net.httpserver.HttpServer;
 import com.sun.net.httpserver.HttpExchange;
 import java.awt.image.BufferedImage;
 import java.net.InetSocketAddress;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
+import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
@@ -49,8 +52,20 @@ import org.junit.jupiter.api.io.TempDir;
 class CogAdapterTest {
   @BeforeAll static void configure() { ServiceConfiguration.injectInstantiators(); }
 
+  @Test void ellipsoidalProjectionNameMatchesEpsg6933() throws Exception {
+    var latLon = CRS.decode("EPSG:4326", true);
+    var expected = CRS.findMathTransform(latLon, CRS.decode("EPSG:6933", true));
+    var fallback = CRS.findMathTransform(latLon, CogReader.easeGridCrs());
+    var point = new double[]{30, 45};
+    var standard = new double[2];
+    var actual = new double[2];
+    expected.transform(point, 0, standard, 0, 1);
+    fallback.transform(point, 0, actual, 0, 1);
+    assertArrayEquals(standard, actual, 1e-6);
+  }
+
   @Test void numericEntryPointsReadOnlyRangesAndEmitWorldAlignedCells(@TempDir Path temp) throws Exception {
-    byte[] tiff = tiledTiff(temp.resolve("raster.tif"));
+    byte[] tiff = acrossRangeBoundary(tiledTiff(temp.resolve("raster.tif")));
     var transferred = new AtomicLong();
     var fullRequests = new AtomicLong();
     var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
@@ -264,5 +279,28 @@ class CogAdapterTest {
       writer.dispose();
     }
     return Files.readAllBytes(path);
+  }
+
+  /** Place a tile offset across two HTTP blocks while leaving the image data in its original position. */
+  private static byte[] acrossRangeBoundary(byte[] source) {
+    var order = source[0] == 'I' ? ByteOrder.LITTLE_ENDIAN : ByteOrder.BIG_ENDIAN;
+    var tiff = ByteBuffer.wrap(source).order(order);
+    assertEquals(42, tiff.getShort(2), "Expected a classic TIFF fixture");
+    int directory = tiff.getInt(4);
+    int entries = Short.toUnsignedInt(tiff.getShort(directory));
+    for (int i = 0; i < entries; i++) {
+      int entry = directory + 2 + i * 12;
+      if (tiff.getShort(entry) != 324) continue;
+      assertEquals(4, tiff.getShort(entry + 2), "Expected LONG tile offsets");
+      int length = Math.multiplyExact(tiff.getInt(entry + 4), Integer.BYTES);
+      assertTrue(length > Integer.BYTES);
+      int blockSize = 64 * 1024;
+      int moved = (source.length / blockSize + 2) * blockSize - 2;
+      var expanded = Arrays.copyOf(source, moved + length);
+      System.arraycopy(source, tiff.getInt(entry + 8), expanded, moved, length);
+      ByteBuffer.wrap(expanded).order(order).putInt(entry + 8, moved);
+      return expanded;
+    }
+    throw new AssertionError("Fixture has no TileOffsets field");
   }
 }

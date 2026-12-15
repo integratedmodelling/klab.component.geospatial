@@ -50,13 +50,8 @@ final class StacCatalog {
   }
 
   static Artifact.Type classify(JsonNode asset, String path) {
-    var roles = asset.path("roles");
-    if (roles.isArray() && !roles.isEmpty()) {
-      var presentationOnly = true;
-      for (var role : roles) {
-        if (!Set.of("thumbnail", "overview", "metadata").contains(role.asText())) presentationOnly = false;
-      }
-      if (presentationOnly) throw new IllegalArgumentException("STAC asset has presentation or metadata roles only");
+    if (StacAssetSelection.presentationOnly(asset)) {
+      throw new IllegalArgumentException("STAC asset has presentation or metadata roles only");
     }
     var mime = asset.path("type").asText("").toLowerCase(Locale.ROOT);
     String name = path == null ? "" : path.toLowerCase(Locale.ROOT);
@@ -311,7 +306,9 @@ final class StacCatalog {
         return found.type();
       }
     }
-    throw new IOException("Cannot determine type of absent STAC asset");
+    String asset = selection.key() == null ? "matching the metadata selector" : "'" + selection.key() + "'";
+    var catalogue = document.path("id").asText(landing.uri().getPath());
+    throw new IOException("Cannot find STAC asset " + asset + " in " + catalogue);
   }
 
   private static JsonNode link(JsonNode node, String rel) {

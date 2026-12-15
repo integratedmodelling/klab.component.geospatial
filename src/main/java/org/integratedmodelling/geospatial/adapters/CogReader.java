@@ -1,5 +1,6 @@
 package org.integratedmodelling.geospatial.adapters;
 
+import it.geosolutions.imageioimpl.plugins.tiff.TIFFImageReaderSpi;
 import java.awt.Rectangle;
 import java.io.IOException;
 import java.io.InterruptedIOException;
@@ -14,12 +15,20 @@ import java.util.Objects;
 import java.util.function.Consumer;
 import java.util.regex.Pattern;
 import javax.imageio.stream.ImageInputStreamImpl;
+import org.geotools.api.data.DataSourceException;
+import org.geotools.api.referencing.FactoryException;
+import org.geotools.api.referencing.NoSuchIdentifierException;
+import org.geotools.api.referencing.crs.CoordinateReferenceSystem;
 import org.geotools.coverage.grid.GridCoverage2D;
 import org.geotools.coverage.grid.GridEnvelope2D;
 import org.geotools.coverage.grid.GridGeometry2D;
 import org.geotools.coverage.grid.io.AbstractGridFormat;
+import org.geotools.coverage.grid.io.imageio.geotiff.GeoTiffIIOMetadataDecoder;
+import org.geotools.coverage.grid.io.imageio.geotiff.codes.GeoTiffPCSCodes;
 import org.geotools.gce.geotiff.GeoTiffReader;
 import org.geotools.api.parameter.GeneralParameterValue;
+import org.geotools.referencing.CRS;
+import org.geotools.util.factory.Hints;
 import org.integratedmodelling.geospatial.adapters.raster.RasterEncoder;
 import org.integratedmodelling.geospatial.utils.Geotools;
 import org.integratedmodelling.klab.api.geometry.Geometry;
@@ -32,19 +41,18 @@ final class CogReader {
   private static final int CACHE_BLOCKS = 64;
   private static final long BYTE_LIMIT = 256L * 1024 * 1024;
   private static final Pattern RANGE = Pattern.compile("bytes (\\d+)-(\\d+)/(\\d+)");
-
   private CogReader() {}
 
   static void inspect(URI uri, StacAccess access) throws IOException {
     try (var stream = new RangeStream(uri, access)) {
-      var reader = new GeoTiffReader(stream);
+      var reader = open(stream);
       reader.dispose();
     }
   }
 
   static void read(URI uri, Geometry geometry, StacAccess access, Consumer<GridCoverage2D> use) throws Exception {
     try (var stream = new RangeStream(uri, access)) {
-      var reader = new GeoTiffReader(stream);
+      var reader = open(stream);
       try {
         var space = Scale.create(geometry).getSpace();
         var bounds = Geotools.checkEnvelope(space.getEnvelope()).transform(reader.getCoordinateReferenceSystem(), true);
@@ -64,6 +72,54 @@ final class CogReader {
         reader.dispose();
       }
     }
+  }
+
+  private static GeoTiffReader open(RangeStream stream) throws IOException {
+    try {
+      return new GeoTiffReader(stream);
+    } catch (DataSourceException failure) {
+      if (!missingEqualAreaMethod(failure)) throw failure;
+      stream.seek(0);
+      var image = new TIFFImageReaderSpi().createReaderInstance();
+      try {
+        image.setInput(stream);
+        var metadata = new GeoTiffIIOMetadataDecoder(image.getImageMetadata(0));
+        String code = metadata.getGeoKey(GeoTiffPCSCodes.ProjectedCSTypeGeoKey);
+        String unit = metadata.getGeoKey(GeoTiffPCSCodes.ProjLinearUnitsGeoKey);
+        if (!"6933".equals(code) || (unit != null && !"9001".equals(unit))) throw failure;
+      } finally {
+        image.dispose();
+      }
+      stream.seek(0);
+      try {
+        return new GeoTiffReader(stream, new Hints(Hints.FORCE_LONGITUDE_FIRST_AXIS_ORDER, Boolean.TRUE,
+            Hints.DEFAULT_COORDINATE_REFERENCE_SYSTEM, easeGridCrs()));
+      } catch (FactoryException incompatibleProjection) {
+        failure.addSuppressed(incompatibleProjection);
+        throw failure;
+      }
+    }
+  }
+
+  private static boolean missingEqualAreaMethod(Throwable failure) {
+    for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+      if (cause instanceof NoSuchIdentifierException identifier
+          && "Lambert Cylindrical Equal Area".equalsIgnoreCase(identifier.getIdentifierCode())) return true;
+    }
+    return false;
+  }
+
+  static CoordinateReferenceSystem easeGridCrs() throws FactoryException {
+    // EPSG:6933 uses the ellipsoidal method exposed by GeoTools as Cylindrical_Equal_Area.
+    return CRS.parseWKT("""
+        PROJCS["WGS 84 / NSIDC EASE-Grid 2.0 Global",
+          GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],
+            PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],
+          PROJECTION["Cylindrical_Equal_Area"],
+          PARAMETER["central_meridian",0],PARAMETER["standard_parallel_1",30],
+          PARAMETER["false_easting",0],PARAMETER["false_northing",0],
+          UNIT["metre",1],AXIS["Easting",EAST],AXIS["Northing",NORTH],AUTHORITY["EPSG","6933"]]
+        """);
   }
 
   private static final class RangeStream extends ImageInputStreamImpl {
@@ -106,13 +162,18 @@ final class CogReader {
       Objects.checkFromIndexSize(offset, length, buffer.length);
       bitOffset = 0;
       if (length == 0) return 0;
-      var data = block();
-      if (data == null) return -1;
-      int from = (int) (streamPos % BLOCK_SIZE);
-      int count = Math.min(length, data.length - from);
-      System.arraycopy(data, from, buffer, offset, count);
-      streamPos += count;
-      return count;
+      // ImageInputStreamImpl reads a primitive with a single call to read(byte[], ...).
+      int copied = 0;
+      while (copied < length) {
+        var data = block();
+        if (data == null) break;
+        int from = (int) (streamPos % BLOCK_SIZE);
+        int count = Math.min(length - copied, data.length - from);
+        System.arraycopy(data, from, buffer, offset + copied, count);
+        streamPos += count;
+        copied += count;
+      }
+      return copied == 0 ? -1 : copied;
     }
 
     private byte[] block() throws IOException {

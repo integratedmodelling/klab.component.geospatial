@@ -6,12 +6,14 @@ import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.regex.Pattern;
 import org.integratedmodelling.klab.api.knowledge.Resource;
 
 /** A resource's asset key, band alias, or metadata predicate. */
 record StacAssetSelection(String key, List<Field> path, String value, String source) {
   private static final Pattern FIELD = Pattern.compile("([\\w:-]+)(?:\\[([0-9]+)\\])?");
+  private static final Set<String> PRESENTATION_ROLES = Set.of("thumbnail", "overview", "metadata");
 
   record Field(String name, int index) {}
   record Match(String id, JsonNode data, int band) {}
@@ -52,9 +54,12 @@ record StacAssetSelection(String key, List<Field> path, String value, String sou
 
   Match match(JsonNode assets, boolean bandAliases) {
     if (footprints()) return null;
-    if (key != null && assets.has(key)) return new Match(key, assets.get(key), -1);
+    if (key != null && assets.has(key) && !presentationOnly(assets.get(key))) {
+      return new Match(key, assets.get(key), -1);
+    }
     Match result = null;
     for (var entry : assets.properties()) {
+      if (presentationOnly(entry.getValue())) continue;
       Match candidate = match(entry, bandAliases);
       if (candidate == null) continue;
       if (result != null) {
@@ -63,6 +68,15 @@ record StacAssetSelection(String key, List<Field> path, String value, String sou
       result = candidate;
     }
     return result;
+  }
+
+  static boolean presentationOnly(JsonNode asset) {
+    var roles = asset.path("roles");
+    if (!roles.isArray() || roles.isEmpty()) return false;
+    for (var role : roles) {
+      if (!PRESENTATION_ROLES.contains(role.asText())) return false;
+    }
+    return true;
   }
 
   private Match match(Map.Entry<String, JsonNode> entry, boolean bandAliases) {
