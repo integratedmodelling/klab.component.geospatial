@@ -3,6 +3,7 @@ package org.integratedmodelling.geospatial.adapters;
 import java.io.IOException;
 import java.net.URI;
 import java.util.*;
+import org.geotools.filter.text.ecql.ECQL;
 import org.geotools.referencing.crs.DefaultGeographicCRS;
 import org.integratedmodelling.geospatial.utils.Geotools;
 import org.integratedmodelling.klab.api.data.Data;
@@ -25,6 +26,9 @@ import org.w3c.dom.Element;
       @Parameter(name = "typeName", type = Artifact.Type.TEXT, description = "Qualified feature type name"),
       @Parameter(name = "wfsVersion", type = Artifact.Type.TEXT, optional = true, description = "Requested WFS version"),
       @Parameter(name = "outputFormat", type = Artifact.Type.TEXT, optional = true, description = "Advertised GeoJSON or GML media type"),
+      @Parameter(name = "nameAttribute", type = Artifact.Type.TEXT, optional = true, description = "Property used to name returned features"),
+      @Parameter(name = "filter", type = Artifact.Type.TEXT, optional = true,
+          description = "ECQL feature filter (GeoJSON requests require WFS CQL_FILTER support)"),
       @Parameter(name = "pageSize", type = Artifact.Type.NUMBER, optional = true, description = "Maximum features per WFS page")
     })
 public class WFSAdapter {
@@ -104,30 +108,42 @@ public class WFSAdapter {
 
   @ResourceAdapter.Validator(phase = ResourceAdapter.Validator.LifecyclePhase.LocalImport)
   public Notification validate(Resource resource, Scope scope) {
-    try { discover(resource, scope); return Notification.info("WFS feature type available", Notification.Outcome.Success); }
+    try {
+      String expression = filter(resource);
+      if (expression != null) ECQL.toFilter(expression);
+      discover(resource, scope);
+      return Notification.info("WFS feature type available", Notification.Outcome.Success);
+    }
     catch (Exception failure) { return Notification.error(failure.getMessage()); }
   }
 
   public Notification validate(Resource resource) { return validate(resource, null); }
 
+  private static String filter(Resource resource) {
+    return StacAssetSelection.nonblank(resource.getParameters().get("filter", String.class));
+  }
+
   @ResourceAdapter.Encoder
   public void encode(Resource resource, Data.Builder output, Geometry geometry, Observable observable, ContextScope scope)
       throws Exception {
     var service = discover(resource, scope);
-    var writer = new FeatureWriter(output, observable, geometry, scope, resource.getUrn());
+    var writer = new FeatureWriter(output, observable, geometry, scope, resource.getUrn(),
+        StacAssetSelection.nonblank(resource.getParameters().get("nameAttribute", String.class)));
     String type = resource.getParameters().get("typeName", String.class);
     int size = resource.getParameters().get("pageSize", 1000);
     if (size < 1 || size > 10000) throw new IllegalArgumentException("Invalid WFS page size");
     boolean modern = service.version().startsWith("2.");
     String crs = service.crs();
+    String expression = filter(resource);
     var query = new LinkedHashMap<String,String>();
     query.put("service", "WFS"); query.put("request", "GetFeature"); query.put("version", service.version());
     query.put(modern ? "typeNames" : "typeName", type); query.put("srsName", crs);
     if (isGml(service.format()) || crs == null) {
-      readGml(service, type, geometry, writer, size);
+      readGml(service, type, geometry, writer, size, expression);
       return;
     }
     query.put("outputFormat", service.format());
+    if (expression != null) query.put("CQL_FILTER", expression);
     query.put(modern ? "count" : "maxFeatures", Integer.toString(size));
     var space = Scale.create(geometry).getSpace();
     if (space != null && space.getEnvelope() != null) {
@@ -162,7 +178,8 @@ public class WFSAdapter {
     }
   }
 
-  private static void readGml(Catalog service, String type, Geometry geometry, FeatureWriter writer, int pageSize)
+  private static void readGml(Catalog service, String type, Geometry geometry, FeatureWriter writer,
+      int pageSize, String expression)
       throws Exception {
     var capabilities = CatalogueHttp.query(service.url(), Map.of("service", "WFS", "request", "GetCapabilities",
         "version", service.version())).toURL();
@@ -193,12 +210,14 @@ public class WFSAdapter {
       var location = schema.getGeometryDescriptor();
       if (location == null || location.getCoordinateReferenceSystem() == null) throw new IOException("Missing WFS geometry CRS");
       var query = new org.geotools.api.data.Query(schema.getTypeName());
+      var filter = expression == null ? org.geotools.api.filter.Filter.INCLUDE : ECQL.toFilter(expression);
       var space = geometry == null ? null : Scale.create(geometry).getSpace();
       if (space != null && space.getEnvelope() != null) {
         var bounds = Geotools.checkEnvelope(space.getEnvelope()).transform(location.getCoordinateReferenceSystem(), true);
         var filters = org.geotools.factory.CommonFactoryFinder.getFilterFactory();
-        query.setFilter(filters.bbox(filters.property(location.getLocalName()), bounds));
+        filter = filters.and(filter, filters.bbox(filters.property(location.getLocalName()), bounds));
       }
+      query.setFilter(filter);
       var toGeoJson = org.geotools.referencing.CRS.findMathTransform(
           location.getCoordinateReferenceSystem(), DefaultGeographicCRS.WGS84, true);
       query.setMaxFeatures(pageSize);

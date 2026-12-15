@@ -19,11 +19,12 @@ import org.integratedmodelling.klab.api.services.runtime.extension.KlabFunction;
 
 @ResourceAdapter(name = "cog", type = Artifact.Type.NUMBER, version = Version.CURRENT, embeddable = true,
     minSizeForSplitting = 1000000L, fillCurve = Data.FillCurve.D2_XY, parameters = {
-      @Parameter(name = "url", type = Artifact.Type.URL, description = "Cloud Optimized GeoTIFF URL"),
+      @Parameter(name = "url", type = Artifact.Type.TEXT, description = "Cloud Optimized GeoTIFF HTTP(S) URL or S3 object URI"),
       @Parameter(name = "band", type = Artifact.Type.NUMBER, optional = true, urnParameter = true, description = "Zero-based raster band"),
       @Parameter(name = "bandmixer", type = Artifact.Type.TEXT, optional = true, urnParameter = true, description = "Raster band reduction"),
       @Parameter(name = "nodata", type = Artifact.Type.NUMBER, optional = true, urnParameter = true, description = "Override source NoData"),
       @Parameter(name = "interpolation", type = Artifact.Type.TEXT, optional = true, urnParameter = true, description = "Raster interpolation"),
+      @Parameter(name = "transform", type = Artifact.Type.TEXT, optional = true, urnParameter = true, description = "Expression to transform raster values"),
       @Parameter(name = "credentialId", type = Artifact.Type.TEXT, optional = true, description = "HTTP credential set ID or name"),
       @Parameter(name = "s3CredentialId", type = Artifact.Type.TEXT, optional = true, description = "S3 credential set ID or name"),
       @Parameter(name = "s3Region", type = Artifact.Type.TEXT, optional = true, description = "S3 signing region"),

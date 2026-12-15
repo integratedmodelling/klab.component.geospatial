@@ -26,15 +26,22 @@ final class FeatureWriter {
   private final Scale support;
   private final org.locationtech.jts.geom.Geometry region;
   private final String resource;
+  private final String nameAttribute;
   private final HashSet<String> seen = new HashSet<>();
 
   FeatureWriter(Data.Builder output, Observable target, Geometry geometry, Scope scope, String resource) {
+    this(output, target, geometry, scope, resource, null);
+  }
+
+  FeatureWriter(Data.Builder output, Observable target, Geometry geometry, Scope scope, String resource,
+      String nameAttribute) {
     this.output = java.util.Objects.requireNonNull(output, "Missing feature output builder");
     this.individual = target.getSemantics().isCollective() ? target.builder(scope).collective(false).buildObservable() : target;
     if (individual == null || individual.getSemantics().isCollective()) throw new IllegalArgumentException("Expected singular feature semantics");
     this.support = geometry == null ? null : Scale.create(geometry);
     this.region = support == null || support.getSpace() == null ? null : Utils.Space.getStandardizedJTSShape(support);
     this.resource = Urn.removeParameters(resource);
+    this.nameAttribute = nameAttribute;
   }
 
   static Iterable<JsonNode> features(JsonNode document) {
@@ -90,7 +97,16 @@ final class FeatureWriter {
     String identity = "geospatial:" + UUID.nameUUIDFromBytes((resource + "\u0000" + key).getBytes(StandardCharsets.UTF_8));
     var location = ShapeImpl.create(geometry, Projection.getLatLon());
     Geometry childGeometry = support == null ? Scale.create(location) : support.with(location);
-    var child = output.object(java.util.Objects.toString(properties.get("name"), id), individual, childGeometry, Urn.of(identity));
+    Object name = properties.get(nameAttribute == null ? "name" : nameAttribute);
+    if (name == null && nameAttribute != null) {
+      for (var entry : properties.entrySet()) {
+        if (nameAttribute.equalsIgnoreCase(entry.getKey()) && entry.getValue() != null) {
+          name = entry.getValue();
+          break;
+        }
+      }
+    }
+    var child = output.object(java.util.Objects.toString(name, id), individual, childGeometry, Urn.of(identity));
     properties.forEach(child::metadata);
     child.metadata("im:source-feature-id", id);
   }

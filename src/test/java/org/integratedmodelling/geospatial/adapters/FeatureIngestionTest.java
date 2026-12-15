@@ -75,6 +75,28 @@ class FeatureIngestionTest {
   }
   SerializingDataBuilder output() { return new SerializingDataBuilder("sites", individual, null, region, null); }
 
+  @Test void publicWfsUsesNoCredentialAndPreservesLegacyFilterAndNames(@TempDir Path temp) throws Exception {
+    var vault = new AdapterVaultFixture(temp, mock(BaseService.class));
+    var caller = vault.caller("reader");
+    vault.save(url + "/wfs", "Private access", "key", Map.of("key", "fixture-bearer"));
+    assertNull(AdapterCredentials.http(URI.create(url + "/wfs"), caller, null));
+    fixtures.put("/caps", """
+        <WFS_Capabilities version="1.0.0">
+          <FeatureType><Name>test:sites</Name></FeatureType>
+        </WFS_Capabilities>
+        """);
+    fixtures.put("/features", collection(point("a", 0)));
+    var resource = resource();
+    resource.getParameters().putAll(Map.of("serviceUrl", url + "/wfs", "typeName", "test:sites",
+        "wfsVersion", "1.0.0", "filter", "text <> '000'", "nameAttribute", "TEXT"));
+    var adapter = new WFSAdapter();
+    assertEquals(Notification.Level.Info, adapter.validate(resource, caller).getLevel());
+    var output = output();
+    adapter.encode(resource, output, region, individual, caller);
+    assertEquals("008", transported(output).getFirst().name());
+    assertTrue(queries.stream().anyMatch(query -> query.contains("CQL_FILTER=")));
+  }
+
   @Test void protectedWfsAndWcsUseServiceVaultForDiscoveryAndData(@TempDir Path temp) throws Exception {
     var vault = new AdapterVaultFixture(temp.resolve("credentials"), mock(BaseService.class));
     String id = vault.save(url + "/protected", "Geodata", "key", Map.of("key", "fixture-bearer"));

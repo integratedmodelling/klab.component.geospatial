@@ -21,6 +21,7 @@ public final class AdapterCredentials {
   }
 
   public static ExternalAuthenticationCredentials resolve(URI destination, Scope scope, String id) {
+    if (id != null && id.isBlank()) id = null;
     if (!authenticated(scope)) {
       if (id != null) throw new SecurityException("An authenticated caller is required for a credential reference");
       return null;
@@ -31,7 +32,7 @@ public final class AdapterCredentials {
       return null;
     }
     if (scope instanceof ServiceUserScope server && server.getService() instanceof BaseService owner) {
-      return owner.credentialVault().resolveNamed(id, endpoint, scope);
+      return id == null ? null : owner.credentialVault().resolveNamed(id, endpoint, scope);
     }
     if (id != null) throw new SecurityException("A credential reference requires the executing service's vault");
     // Embedded clients can use their own encrypted, per-principal vault.
