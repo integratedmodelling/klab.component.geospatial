@@ -33,7 +33,7 @@ class WcsAuthenticationTest {
     }
   }
 
-  @Test void callerScopeIsForwardedAndServiceCacheIsIsolatedByUser() {
+  @Test void callerScopeIsForwardedAndAuthenticatedRequestsRecheckTheVault() {
     WCSAdapter.services.clear();
     var first = caller("first");
     var second = caller("second");
@@ -42,12 +42,12 @@ class WcsAuthenticationTest {
         (manager, construction) -> arguments.add(new ArrayList<>(construction.arguments())))) {
       var version = Version.create("2.0.1");
       var a = WCSAdapter.getService("https://public.example.test/wcs", version, first);
-      assertSame(a, WCSAdapter.getService("https://public.example.test/wcs", version, first));
+      assertNotSame(a, WCSAdapter.getService("https://public.example.test/wcs", version, first));
       var b = WCSAdapter.getService("https://public.example.test/wcs", version, second);
       assertNotSame(a, b);
-      assertEquals(2, managers.constructed().size());
+      assertEquals(3, managers.constructed().size());
       assertSame(first, arguments.get(0).get(2));
-      assertSame(second, arguments.get(1).get(2));
+      assertSame(second, arguments.get(2).get(2));
     } finally {
       WCSAdapter.services.clear();
     }

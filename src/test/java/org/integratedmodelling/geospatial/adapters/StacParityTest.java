@@ -1,0 +1,131 @@
+package org.integratedmodelling.geospatial.adapters;
+
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.*;
+
+import com.sun.net.httpserver.HttpServer;
+import java.awt.image.BufferedImage;
+import java.net.InetSocketAddress;
+import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Map;
+import org.geotools.coverage.grid.GridCoverageFactory;
+import org.geotools.gce.geotiff.GeoTiffWriter;
+import org.geotools.geometry.jts.ReferencedEnvelope;
+import org.geotools.referencing.CRS;
+import org.integratedmodelling.common.data.BaseDataImpl;
+import org.integratedmodelling.common.data.SerializingDataBuilder;
+import org.integratedmodelling.klab.api.collections.Parameters;
+import org.integratedmodelling.klab.api.data.Data;
+import org.integratedmodelling.klab.api.data.Storage;
+import org.integratedmodelling.klab.api.geometry.Geometry;
+import org.integratedmodelling.klab.api.knowledge.Resource;
+import org.integratedmodelling.klab.api.knowledge.Urn;
+import org.integratedmodelling.klab.api.scope.ContextScope;
+import org.integratedmodelling.klab.api.services.KlabService;
+import org.integratedmodelling.klab.components.ComponentRegistry;
+import org.integratedmodelling.klab.configuration.ServiceConfiguration;
+import org.integratedmodelling.klab.runtime.storage.NumericResourceBuffer;
+import org.integratedmodelling.klab.services.base.BaseService;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+class StacParityTest {
+  @Test void registeredStacReducesSelectedItemsAndTransportsClassLabels(@TempDir Path temp) throws Exception {
+    ServiceConfiguration.injectInstantiators();
+    byte[][] images = {
+        tiff(temp.resolve("first.tif"), 2, 5, 255, 255),
+        tiff(temp.resolve("second.tif"), 2, 7, 9, 255),
+        tiff(temp.resolve("third.tif"), 4, 255, 255, 255)
+    };
+    var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+    server.createContext("/", exchange -> {
+      try (exchange) {
+        String path = exchange.getRequestURI().getPath();
+        byte[] response;
+        if (path.endsWith(".tif")) {
+          response = images[Integer.parseInt(path.substring(1, 2)) - 1];
+        } else if (path.equals("/collection.json")) {
+          response = """
+              {"type":"Collection","id":"fixture",
+               "item_assets":{"numeric":{"type":"image/tiff"},"class":{"type":"image/tiff",
+                   "file:values":[{"values":[2,4],"summary":"Forest"}],
+                   "raster:bands":[{"classification:classes":[{"value":7,"name":"Water"}]}]}},
+               "links":[{"rel":"item","href":"3.json"},{"rel":"item","href":"1.json"},
+                        {"rel":"item","href":"2.json"},{"rel":"item","href":"0.json"}]}
+              """.getBytes(StandardCharsets.UTF_8);
+        } else {
+          int number = Integer.parseInt(path.substring(1, 2));
+          // A time-excluded Item has no readable raster, so a request for it would fail.
+          String href = number == 0 ? "excluded.tif" : number + ".tif";
+          response = """
+              {"type":"Feature","id":"%s","collection":"fixture","bbox":[10,20,12,22],
+               "properties":{"datetime":"2025-01-0%sT00:00:00Z"},
+               "assets":{"numeric":{"type":"image/tiff","href":"%s"},"class":{"type":"image/tiff","href":"%s"}}}
+              """.formatted(number, number == 0 ? 1 : number + 2, href, href).getBytes(StandardCharsets.UTF_8);
+        }
+        exchange.sendResponseHeaders(200, response.length);
+        exchange.getResponseBody().write(response);
+      }
+    });
+    server.start();
+    var host = mock(BaseService.class, RETURNS_DEEP_STUBS);
+    when(host.serviceType()).thenReturn(KlabService.Type.RESOURCES);
+    when(host.serviceId()).thenReturn("stac-parity-fixture");
+    var registry = ComponentRegistry.ownedBootstrap(host, null, temp.resolve("components"));
+    try {
+      registry.loadExtensions("org.integratedmodelling.geospatial.adapters");
+      var adapter = registry.getAdapter("stac", null, null);
+      String endpoint = "http://127.0.0.1:" + server.getAddress().getPort() + "/collection.json";
+      var grid = Geometry.create("T0(1){ttype=PHYSICAL,tstart=1735776000000,tend=1736208000000}"
+          + "S2(2,2){bbox=[10 12 20 22],proj=EPSG:4326}");
+      var baseUrn = Urn.of("local:reader:test:temporal");
+      var resource = Resource.builder(baseUrn.getUrn()).withAdapterType("stac")
+          .withParameter("collection", endpoint).withParameter("asset", "numeric")
+          .withParameter("nodata", 255).withParameter("aggregation", "sum").build();
+      var scope = mock(ContextScope.class);
+      var observable = PublicAdaptersIT.individual();
+      for (var entry : Map.of("substitute", new double[]{4, 7, 9, Double.NaN},
+          "sum", new double[]{8, 12, 9, Double.NaN}, "avg", new double[]{8.0 / 3, 6, 9, Double.NaN},
+          "most_popular_value", new double[]{2, 7, 9, Double.NaN}).entrySet()) {
+        Urn urn = Urn.of(baseUrn.getUrn() + "#aggregation=" + entry.getKey());
+        var wire = NumericResourceBuffer.create(grid, Data.FillCurve.D2_XY, Storage.DoubleScanner.class);
+        var builder = new SerializingDataBuilder("numeric", observable, null, grid, null);
+        assertTrue(adapter.encode(resource, grid, null, builder, wire, null, observable, urn,
+            Parameters.create(urn.getParameters()), scope), entry.getKey());
+        var data = (BaseDataImpl) builder.build(wire::finish);
+        assertArrayEquals(entry.getValue(),
+            data.asInstance().getDoubleData().stream().mapToDouble(Double::doubleValue).toArray(), 1e-12);
+      }
+      var imported = new StacAdapter().importCatalog(URI.create(endpoint).toURL(), null).stream()
+          .filter(candidate -> candidate.getLocalName().equals("fixture-class")).findFirst().orElseThrow();
+      var metadata = FeatureWriter.JSON.readTree(imported.getMetadata().get(StacClassification.METADATA, String.class));
+      assertEquals("Forest", metadata.path("default").path("2").asText());
+      assertEquals("Water", metadata.path("0").path("7").asText());
+      resource.getParameters().putAll(Map.of("asset", "class", "aggregation", "most_popular_value"));
+      var builder = new SerializingDataBuilder("class", observable, null, grid, null);
+      var wire = NumericResourceBuffer.create(grid, Data.FillCurve.D2_XY, Storage.DoubleScanner.class);
+      assertTrue(adapter.encode(resource, grid, null, builder, wire, null, observable, baseUrn, Parameters.create(), scope));
+      var data = (BaseDataImpl) builder.build(wire::finish);
+      var legend = FeatureWriter.JSON.readTree(data.metadata().get(StacClassification.METADATA, String.class));
+      assertEquals("Forest", legend.path("2").asText());
+      assertEquals("Water", legend.path("7").asText());
+    } finally {
+      server.stop(0);
+      registry.closeOwnedBootstrap();
+    }
+  }
+
+  static byte[] tiff(Path file, int... samples) throws Exception {
+    var image = new BufferedImage(2, 2, BufferedImage.TYPE_BYTE_GRAY);
+    for (int i = 0; i < samples.length; i++) image.getRaster().setSample(i / 2, 1 - i % 2, 0, samples[i]);
+    var coverage = new GridCoverageFactory().create("values", image,
+        new ReferencedEnvelope(10, 12, 20, 22, CRS.decode("EPSG:4326", true)));
+    var writer = new GeoTiffWriter(file.toFile());
+    try { writer.write(coverage, (org.geotools.api.parameter.GeneralParameterValue[]) null); }
+    finally { writer.dispose(); }
+    return Files.readAllBytes(file);
+  }
+}

@@ -14,6 +14,7 @@ import org.w3c.dom.Element;
 public final class CatalogueHttp {
   private static final HttpClient CLIENT = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(15))
       .followRedirects(HttpClient.Redirect.NORMAL).build();
+  private static final HttpClient AUTHENTICATED = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(15)).build();
 
   private CatalogueHttp() {}
 
@@ -27,14 +28,38 @@ public final class CatalogueHttp {
 
   public static String quote(String text) { return URLEncoder.encode(text, StandardCharsets.UTF_8).replace("+", "%20"); }
 
-  static InputStream open(URI uri, JsonNode post) throws IOException {
-    if (!"https".equalsIgnoreCase(uri.getScheme()) && !"http".equalsIgnoreCase(uri.getScheme()))
-      throw new IOException("Expected an HTTP catalogue URL");
+  static boolean isHttp(URI uri) {
+    return ("https".equalsIgnoreCase(uri.getScheme()) || "http".equalsIgnoreCase(uri.getScheme()))
+        && uri.getHost() != null && uri.getRawUserInfo() == null;
+  }
+
+  static InputStream openAuthorized(URI uri, JsonNode post, AdapterCredentials.HttpAccess access) throws IOException {
+    String header = access == null ? null : access.forDestination(uri);
+    return openRequest(uri, post, header == null ? Map.of() : Map.of("Authorization", header), access == null);
+  }
+
+  static InputStream openStac(URI uri, JsonNode post, StacAccess access) throws IOException {
+    var request = access.request(uri, Map.of(), post != null);
+    return openRequest(request.uri(), post, request.headers(), request.headers().isEmpty());
+  }
+
+  private static InputStream openRequest(URI uri, JsonNode post, Map<String, String> headers, boolean redirects)
+      throws IOException {
+    var response = send(uri, post == null ? null : HttpRequest.BodyPublishers.ofString(post.toString()),
+        post == null ? null : "application/json", headers, redirects);
+    return response.body();
+  }
+
+  static HttpResponse<InputStream> send(URI uri, HttpRequest.BodyPublisher body, String contentType,
+      Map<String, String> headers, boolean redirects) throws IOException {
+    if (!isHttp(uri)) throw new IOException("Expected an HTTP catalogue URL");
     var builder = HttpRequest.newBuilder(uri).timeout(Duration.ofSeconds(90));
-    if (post != null) builder.header("Content-Type", "application/json").POST(HttpRequest.BodyPublishers.ofString(post.toString()));
+    headers.forEach(builder::header);
+    if (body != null) builder.header("Content-Type", contentType).POST(body);
     try {
-      var response = CLIENT.send(builder.build(), HttpResponse.BodyHandlers.ofInputStream());
-      if (response.statusCode() / 100 == 2) return response.body();
+      var response = (redirects ? CLIENT : AUTHENTICATED)
+          .send(builder.build(), HttpResponse.BodyHandlers.ofInputStream());
+      if (response.statusCode() / 100 == 2) return response;
       response.body().close();
       throw new IOException("Catalogue returned HTTP " + response.statusCode() + " for " + uri.getHost() + uri.getPath());
     } catch (InterruptedException interrupted) {
@@ -43,8 +68,16 @@ public final class CatalogueHttp {
     }
   }
 
-  static JsonNode json(URI uri, JsonNode post) throws IOException {
-    try (var body = open(uri, post)) {
+  static JsonNode jsonStac(URI uri, JsonNode post, StacAccess access) throws IOException {
+    return parse(openStac(uri, post, access));
+  }
+
+  static JsonNode jsonAuthorized(URI uri, JsonNode post, AdapterCredentials.HttpAccess access) throws IOException {
+    return parse(openAuthorized(uri, post, access));
+  }
+
+  private static JsonNode parse(InputStream input) throws IOException {
+    try (var body = input) {
       byte[] page = body.readNBytes(32 * 1024 * 1024 + 1);
       if (page.length > 32 * 1024 * 1024) throw new IOException("Catalogue page exceeds 32 MiB");
       var node = FeatureWriter.JSON.readTree(page);

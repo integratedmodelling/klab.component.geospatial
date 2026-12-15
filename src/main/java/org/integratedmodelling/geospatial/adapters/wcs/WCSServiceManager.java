@@ -14,21 +14,19 @@ import java.net.http.HttpResponse;
 import java.time.Duration;
 import org.apache.commons.io.IOUtils;
 import org.apache.commons.jxpath.JXPathContext;
-import org.integratedmodelling.common.authentication.Authentication;
 import org.integratedmodelling.common.authentication.Authorization;
+import org.integratedmodelling.geospatial.adapters.AdapterCredentials;
 import org.integratedmodelling.common.knowledge.GeometryRepository;
 import org.integratedmodelling.common.logging.Logging;
 import org.integratedmodelling.geospatial.adapters.RasterAdapter;
 import org.integratedmodelling.klab.api.authentication.ExternalAuthenticationCredentials;
 import org.integratedmodelling.klab.api.data.Version;
 import org.integratedmodelling.klab.api.data.mediation.NumericRange;
-import org.integratedmodelling.klab.api.exceptions.KlabAuthorizationException;
 import org.integratedmodelling.klab.api.exceptions.KlabInternalErrorException;
 import org.integratedmodelling.klab.api.exceptions.KlabIOException;
 import org.integratedmodelling.klab.api.exceptions.KlabUnimplementedException;
 import org.integratedmodelling.klab.api.geometry.Geometry;
 import org.integratedmodelling.klab.api.scope.Scope;
-import org.integratedmodelling.klab.api.scope.UserScope;
 import org.integratedmodelling.klab.api.geometry.impl.GeometryBuilder;
 import org.integratedmodelling.klab.api.knowledge.observation.scale.space.Envelope;
 import org.integratedmodelling.klab.api.knowledge.observation.scale.space.Projection;
@@ -67,7 +65,7 @@ public class WCSServiceManager {
   private Set<String> identifiers = Collections.synchronizedSet(new HashSet<>());
   private String serviceUrl;
   private Version version;
-  private Authorization authorization = null;
+  private java.util.function.Function<URI, String> authorization;
   /*
   Using a cache for WCS responses.
   May use a more sophisticated strategy later. Should have a timeout per entry and a maintenance thread.
@@ -80,12 +78,10 @@ public class WCSServiceManager {
   private static final HttpClient HTTP = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(30)).build();
 
   private <T> HttpResponse<T> request(URI uri, HttpResponse.BodyHandler<T> handler) throws IOException {
-    URI origin = URI.create(serviceUrl);
     for (int redirects = 0; redirects <= 5; redirects++) {
       var request = HttpRequest.newBuilder(uri).timeout(Duration.ofMinutes(5)).GET();
-      if (authorization != null && sameOrigin(origin, uri)) {
-        request.header("Authorization", authorization.getAuthorization());
-      }
+      String header = authorization == null ? null : authorization.apply(uri);
+      if (header != null) request.header("Authorization", header);
       HttpResponse<T> response;
       try {
         response = HTTP.send(request.build(), handler);
@@ -436,20 +432,24 @@ public class WCSServiceManager {
   }
 
   public WCSServiceManager(String serviceUrl, Version version, Scope scope) {
-    this(version, serviceUrl, authorizationFor(serviceUrl, scope));
+    this(serviceUrl, version, scope, null);
   }
 
-  private static Authorization authorizationFor(String url, Scope scope) {
-    if (!(scope instanceof UserScope user) || user.getUser() == null
-        || !user.getUser().isAuthenticated() || user.getUser().isAnonymous()) return null;
-    var credentials = Authentication.INSTANCE.getCredentials(url, scope);
-    if (credentials == null) return null;
-    var authorization = new Authorization(credentials, url);
-    if (!authorization.isOnline()) throw new KlabAuthorizationException("WCS credentials rejected for " + url);
-    return authorization;
+  public WCSServiceManager(String serviceUrl, Version version, Scope scope, String credentialId) {
+    this(version, serviceUrl, credentialAccess(serviceUrl, scope, credentialId));
+  }
+
+  private static java.util.function.Function<URI, String> credentialAccess(String url, Scope scope, String credentialId) {
+    var access = AdapterCredentials.http(URI.create(url), scope, credentialId);
+    return access == null ? null : access::forDestination;
   }
 
   WCSServiceManager(Version version, String serviceUrl, Authorization authorization) {
+    this(version, serviceUrl, authorization == null ? null
+        : (java.util.function.Function<URI, String>) uri -> sameOrigin(URI.create(serviceUrl), uri) ? authorization.getAuthorization() : null);
+  }
+
+  private WCSServiceManager(Version version, String serviceUrl, java.util.function.Function<URI, String> authorization) {
     this.serviceUrl = serviceUrl;
     this.version = version;
     this.authorization = authorization;

@@ -33,7 +33,6 @@ import org.integratedmodelling.klab.api.knowledge.*;
 import org.integratedmodelling.klab.api.scope.ContextScope;
 import org.integratedmodelling.klab.api.scope.SessionScope;
 import org.integratedmodelling.klab.api.scope.Scope;
-import org.integratedmodelling.klab.api.scope.UserScope;
 import org.integratedmodelling.klab.api.services.resources.adapters.Parameter;
 import org.integratedmodelling.klab.api.services.resources.adapters.ResourceAdapter;
 import org.integratedmodelling.klab.api.services.runtime.Notification;
@@ -60,6 +59,8 @@ import org.integratedmodelling.klab.utilities.Utils;
     minSizeForSplitting =
         1000000L, // TODO for now; could become configurable through runtime properties
     parameters = {
+      @Parameter(name = "credentialId", type = Artifact.Type.TEXT, optional = true,
+          description = "WCS credential set ID or name"),
       @Parameter(
           name = "serviceUrl",
           type = Artifact.Type.URL,
@@ -128,16 +129,16 @@ public class WCSAdapter {
       .removalListener((com.google.common.cache.RemovalNotification<Key,CachedFile> entry) -> entry.getValue().release())
       .build();
 
-  private CachedFile coverage(WCSServiceManager.WCSLayer layer, Version version, Geometry geometry) {
+  private CachedFile coverage(WCSServiceManager.WCSLayer layer, Version version, Geometry geometry, boolean cache) {
     var key = new Key(layer, version, geometry.encode());
-    synchronized (files) {
+    if (cache) synchronized (files) {
       var existing = files.getIfPresent(key);
       if (existing != null) return existing.retain();
     }
     var url = layer.buildRetrieveUrl(version, geometry, null);
     try (var input = layer.openCoverage(url)) {
       var result = new CachedFile(getAdjustedCoverage(input, geometry));
-      if (result.file.length() <= CACHE_BYTES) {
+      if (cache && result.file.length() <= CACHE_BYTES) {
         synchronized (files) { files.put(key, result.retain()); }
       }
       return result;
@@ -155,24 +156,26 @@ public class WCSAdapter {
     return getService(serviceUrl, version, null);
   }
 
-  public static synchronized WCSServiceManager getService(String serviceUrl, Version version, Scope scope) {
+  public static WCSServiceManager getService(String serviceUrl, Version version, Scope scope) {
+    return getService(serviceUrl, version, scope, null);
+  }
 
-    String principal = scope instanceof UserScope user && user.getUser() != null
-            && user.getUser().isAuthenticated() && !user.getUser().isAnonymous()
-        ? user.getUser().getUsername() : "";
-    var key = principal.length() + ":" + principal + ":" + serviceUrl + ":" + version;
+  private static synchronized WCSServiceManager getService(String serviceUrl, Version version, Scope scope, String credentialId) {
 
-    if (services.containsKey(key)) {
+    var key = serviceUrl + ":" + version;
+    boolean cache = credentialId == null && !AdapterCredentials.authenticated(scope);
+    if (cache && services.containsKey(key)) {
       return services.get(key);
     }
 
     Logging.INSTANCE.info(
         "Attempting to connect to WCS service at " + serviceUrl + " version " + version + " ...");
-    WCSServiceManager ret = new WCSServiceManager(serviceUrl, version, scope);
+    WCSServiceManager ret = credentialId == null ? new WCSServiceManager(serviceUrl, version, scope)
+        : new WCSServiceManager(serviceUrl, version, scope, credentialId);
     if (!ret.hasErrors()) {
       Logging.INSTANCE.info(
           "Connected to WCS service at " + serviceUrl + " version " + version + ".");
-      services.put(key, ret);
+      if (cache) services.put(key, ret);
     } else {
       Logging.INSTANCE.info(
           "Unable to connect to WCS service at " + serviceUrl + " version " + version + ".");
@@ -214,14 +217,14 @@ public class WCSAdapter {
     WCSServiceManager service =
         getService(
             resource.getParameters().get("serviceUrl", String.class),
-            Version.create(resource.getParameters().get("wcsVersion", String.class)), scope);
+            Version.create(resource.getParameters().get("wcsVersion", String.class)), scope, credentialId(resource));
     var layer = service.getLayer(resource.getParameters().get("wcsIdentifier", String.class));
 
     if (layer == null) throw new KlabIOException("Cannot access WCS layer " + resource.getParameters().get("wcsIdentifier"));
     var overrides = Parameters.<String>create(urn.getParameters());
     var configured = resource.getParameters().get("coverageVersion", String.class);
     var transfer = configured == null ? service.getServiceVersion() : Version.create(configured);
-    var cached = coverage(layer, transfer, geometry);
+    var cached = coverage(layer, transfer, geometry, !AdapterCredentials.authenticated(scope) && credentialId(resource) == null);
     try {
       RasterEncoder.INSTANCE.withFileCoverage(cached.file, image -> {
         RasterEncoder.INSTANCE.encodeFromCoverage(resource, overrides, image, geometry, builder, scope,
@@ -231,12 +234,16 @@ public class WCSAdapter {
     } finally { cached.release(); }
   }
 
+  private static String credentialId(Resource resource) {
+    return StacAssetSelection.nonblank(resource.getParameters().get("credentialId", String.class));
+  }
+
   @ResourceAdapter.Validator(phase = ResourceAdapter.Validator.LifecyclePhase.LocalImport)
   public Notification validateImported(Resource resource, Scope scope) {
     try {
       var serviceUrl = resource.getParameters().get("serviceUrl", String.class);
       var version = Version.create(resource.getParameters().get("wcsVersion", String.class));
-      WCSServiceManager service = getService(serviceUrl, version, scope);
+      WCSServiceManager service = getService(serviceUrl, version, scope, credentialId(resource));
       if (service == null) {
         return Notification.warning("Unable to connect to WCS service at " + serviceUrl);
       }
@@ -261,7 +268,7 @@ public class WCSAdapter {
   public Notification preContextualization(Resource resource, ContextScope scope) {
     var serviceUrl = resource.getParameters().get("serviceUrl", String.class);
     var version = Version.create(resource.getParameters().get("wcsVersion", String.class));
-    WCSServiceManager service = getService(serviceUrl, version, scope);
+    WCSServiceManager service = getService(serviceUrl, version, scope, credentialId(resource));
     if (service == null) {
       return Notification.warning("Unable to connect to WCS service at " + serviceUrl);
     }

@@ -81,6 +81,10 @@ final class FeatureWriter {
 
   void write(org.locationtech.jts.geom.Geometry geometry, java.util.Map<String,?> properties, String dataset, String id) {
     if (geometry == null || geometry.isEmpty() || (region != null && !region.intersects(geometry))) return;
+    writeSelected(geometry, properties, dataset, id);
+  }
+
+  void writeSelected(org.locationtech.jts.geom.Geometry geometry, java.util.Map<String,?> properties, String dataset, String id) {
     var key = dataset + "\u0000" + id;
     if (!seen.add(key)) return;
     String identity = "geospatial:" + UUID.nameUUIDFromBytes((resource + "\u0000" + key).getBytes(StandardCharsets.UTF_8));

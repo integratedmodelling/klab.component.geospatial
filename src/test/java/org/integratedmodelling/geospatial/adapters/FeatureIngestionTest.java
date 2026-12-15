@@ -11,13 +11,20 @@ import org.apache.avro.io.DecoderFactory;
 import org.apache.avro.specific.SpecificDatumReader;
 import org.integratedmodelling.common.data.BaseDataImpl;
 import org.integratedmodelling.common.data.SerializingDataBuilder;
+import org.integratedmodelling.klab.api.collections.Parameters;
 import org.integratedmodelling.klab.api.data.Data;
+import org.integratedmodelling.klab.api.data.Storage;
 import org.integratedmodelling.klab.api.geometry.Geometry;
 import org.integratedmodelling.klab.api.knowledge.*;
 import org.integratedmodelling.klab.api.knowledge.Observable;
+import org.integratedmodelling.klab.api.scope.UserScope;
+import org.integratedmodelling.klab.api.services.ResourcesService;
 import org.integratedmodelling.klab.api.services.resources.impl.ResourceImpl;
+import org.integratedmodelling.klab.api.services.runtime.Notification;
 import org.integratedmodelling.klab.common.data.Instance;
 import org.integratedmodelling.klab.configuration.ServiceConfiguration;
+import org.integratedmodelling.klab.runtime.storage.NumericResourceBuffer;
+import org.integratedmodelling.klab.services.base.BaseService;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -67,6 +74,142 @@ class FeatureIngestionTest {
     return BaseDataImpl.create(instance,List.of()).children();
   }
   SerializingDataBuilder output() { return new SerializingDataBuilder("sites", individual, null, region, null); }
+
+  @Test void protectedWfsAndWcsUseServiceVaultForDiscoveryAndData(@TempDir Path temp) throws Exception {
+    var vault = new AdapterVaultFixture(temp.resolve("credentials"), mock(BaseService.class));
+    String id = vault.save(url + "/protected", "Geodata", "key", Map.of("key", "fixture-bearer"));
+    var caller = vault.caller("reader");
+    var requests = new ArrayList<String>();
+    byte[] image = StacParityTest.tiff(temp.resolve("coverage.tif"), 2, 4, 6, 8);
+    server.createContext("/protected/", exchange -> {
+      try (exchange) {
+        String header = exchange.getRequestHeaders().getFirst("Authorization");
+        if (!"Bearer fixture-bearer".equals(header)) {
+          exchange.sendResponseHeaders(401, -1);
+          return;
+        }
+        String request = exchange.getRequestURI().getQuery();
+        requests.add(request == null ? exchange.getRequestMethod() : request.toLowerCase(Locale.ROOT));
+        byte[] response;
+        if (exchange.getRequestURI().getPath().endsWith("/wfs")) {
+          response = (request.contains("GetCapabilities")
+              ? "<WFS_Capabilities version='2.0.0'><FeatureType><Name>test:sites</Name></FeatureType></WFS_Capabilities>"
+              : collection(point("secured", 0))).getBytes(StandardCharsets.UTF_8);
+        } else if (exchange.getRequestURI().getPath().endsWith("/gml")) {
+          response = "<feature/>".getBytes(StandardCharsets.UTF_8);
+        } else if (request.toLowerCase(Locale.ROOT).contains("getcapabilities")) {
+          response = """
+              <WCS_Capabilities version="1.0.0"><CoverageOfferingBrief><name>fixture</name>
+              <lonLatEnvelope><pos>10 20</pos><pos>12 22</pos></lonLatEnvelope>
+              </CoverageOfferingBrief></WCS_Capabilities>
+              """.getBytes(StandardCharsets.UTF_8);
+        } else if (request.contains("DescribeCoverage")) {
+          response = """
+              <CoverageDescription><Envelope srsName="EPSG:4326"><lowerCorner>10 20</lowerCorner>
+                <upperCorner>12 22</upperCorner></Envelope></CoverageDescription>
+              """.getBytes(StandardCharsets.UTF_8);
+        } else {
+          response = image;
+        }
+        exchange.sendResponseHeaders(200, response.length);
+        exchange.getResponseBody().write(response);
+      }
+    });
+
+    var wfs = new WFSAdapter();
+    var features = resource();
+    features.getParameters().putAll(Map.of("serviceUrl", url + "/protected/wfs", "typeName", "test:sites", "credentialId", id));
+    assertEquals(Notification.Level.Info, wfs.validate(features, caller).getLevel());
+    var output = output();
+    wfs.encode(features, output, region, individual, caller);
+    assertEquals("secured", transported(output).getFirst().metadata().get("im:source-feature-id"));
+    assertEquals(Notification.Level.Error, wfs.validate(features, vault.caller("outsider")).getLevel());
+    var gml = new WfsHttpClient(AdapterCredentials.http(URI.create(url + "/protected/wfs"), caller, id));
+    try (var stream = gml.get(URI.create(url + "/protected/gml").toURL()).getResponseStream()) {
+      assertEquals("<feature/>", new String(stream.readAllBytes(), StandardCharsets.UTF_8));
+    }
+
+    var wcs = new WCSAdapter();
+    var coverage = resource();
+    coverage.setType(Artifact.Type.NUMBER);
+    coverage.getParameters().putAll(Map.of("serviceUrl", url + "/protected/wcs", "wcsIdentifier", "fixture",
+        "wcsVersion", "1.0.0", "credentialId", id));
+    assertEquals(Notification.Level.Info, wcs.validateImported(coverage, caller).getLevel());
+    var grid = Geometry.create("S2(2,2){bbox=[10 12 20 22],proj=EPSG:4326}");
+    var wire = NumericResourceBuffer.create(grid, Data.FillCurve.D2_XY, Storage.DoubleScanner.class);
+    wcs.encode(coverage, Urn.of(coverage.getUrn()), (Storage.DoubleScanner) wire, grid, individual, caller);
+    var numeric = (BaseDataImpl) new SerializingDataBuilder("pixels", individual, null, grid, null).build(wire::finish);
+    assertEquals(List.of(2.0, 4.0, 6.0, 8.0), numeric.asInstance().getDoubleData());
+    assertTrue(requests.stream().anyMatch(request -> request.contains("getfeature")));
+    assertTrue(requests.stream().anyMatch(request -> request.contains("describecoverage")));
+    assertTrue(requests.stream().anyMatch(request -> request.contains("getcoverage")));
+    vault.vault.delete(id, vault.administrator);
+    assertEquals(Notification.Level.Error, wcs.validateImported(coverage, caller).getLevel());
+  }
+
+  @Test void catalogImportKeepsCollectionsSeparateAndResolvesLegacySelectors() throws Exception {
+    fixtures.put("/root.json", """
+        {"type":"Catalog","id":"root","links":[
+          {"rel":"child","href":"alpha/collection.json"},{"rel":"child","href":"beta/collection.json"}]}
+        """);
+    for (String id : List.of("alpha", "beta")) {
+      fixtures.put("/" + id + "/collection.json", """
+          {"type":"Collection","id":"%s","title":"Example %s",
+            "assets":{"sites":{"href":"sites.geojson","type":"application/geo+json","roles":["data"]}},
+            "item_assets":{"declared":{"type":"image/tiff"}},
+            "links":[{"rel":"item","href":"item.json"}]}
+          """.formatted(id, id));
+      fixtures.put("/" + id + "/item.json", """
+          {"type":"Feature","id":"same-id","geometry":{"type":"Point","coordinates":[0,0]},
+            "assets":{"observed":{"href":"observed.geojson","type":"application/geo+json",
+              "tags":[{"count":8,"enabled":true}]}}}
+          """);
+      fixtures.put("/" + id + "/sites.geojson", collection(point(id + "-direct", 0)));
+      fixtures.put("/" + id + "/observed.geojson", collection(point(id + "-observed", 0)));
+    }
+
+    var adapter = new StacAdapter();
+    var imported = adapter.importCatalog(URI.create(url + "/root.json").toURL(), null);
+    assertEquals(Set.of("alpha-items", "alpha-sites", "alpha-declared", "alpha-observed",
+        "beta-items", "beta-sites", "beta-declared", "beta-observed"),
+        Set.copyOf(imported.stream().map(Resource::getLocalName).toList()));
+    assertEquals(2, adapter.importCatalog(URI.create(url + "/root.json#collectionId=alpha&regex=sites").toURL(), null).size());
+
+    var service = mock(ResourcesService.class);
+    var scope = mock(UserScope.class, RETURNS_DEEP_STUBS);
+    when(scope.getUser().getUsername()).thenReturn("tester");
+    when(service.submit(any(Resource.class), eq(ResourcesService.SubmissionMode.ADD), same(scope))).thenReturn(List.of());
+    StacAdapter.importCatalog(Parameters.create("url", url + "/root.json", "project", "test",
+        "collectionId", "alpha", "regex", "sites"), service, scope);
+    var submitted = org.mockito.ArgumentCaptor.forClass(Resource.class);
+    verify(service, times(2)).submit(submitted.capture(), eq(ResourcesService.SubmissionMode.ADD), same(scope));
+    assertEquals(List.of("local:tester:test:alpha-items", "local:tester:test:alpha-sites"),
+        submitted.getAllValues().stream().map(Resource::getUrn).toList());
+
+    var direct = imported.stream().filter(r -> "beta-sites".equals(r.getLocalName())).findFirst().orElseThrow();
+    assertEquals(url + "/beta/collection.json", direct.getParameters().get("collection"));
+    assertEquals("Example beta", direct.getMetadata().get("stac.title"));
+    assertEquals(Artifact.Type.OBJECT, adapter.getType(direct));
+    var directOutput = output();
+    adapter.encode(direct, Urn.of("local:test:features:beta"), directOutput, null, region, individual, null);
+    assertEquals(1, transported(directOutput).size());
+    assertTrue(queries.contains("GET /beta/sites.geojson"));
+    assertFalse(queries.contains("GET /alpha/sites.geojson"));
+
+    var selected = resource();
+    selected.getParameters().putAll(Map.of("catalogUrl", url + "/root.json", "collectionId", "alpha",
+        "jsonSelector", "assets.tags[0].count", "jsonValue", "8.0"));
+    assertEquals(Artifact.Type.OBJECT, adapter.getType(selected));
+    assertNotEquals(org.integratedmodelling.klab.api.services.runtime.Notification.Level.Error,
+        adapter.validate(selected).getLevel());
+    var output = output();
+    adapter.encode(selected, Urn.of(selected.getUrn()), output, null, region, individual, null);
+    assertEquals(1, transported(output).size());
+    assertTrue(queries.contains("GET /alpha/observed.geojson"));
+    assertFalse(queries.contains("GET /beta/observed.geojson"));
+    selected.getParameters().put("asset", "sites");
+    assertThrows(IllegalArgumentException.class, () -> adapter.getType(selected));
+  }
 
   @Test void geoJsonFileAndPagedWfsProduceTheSameTypedChildren(@TempDir Path temp) throws Exception {
     String one = point("one",0), two = point("two",1), outside = point("outside",25);

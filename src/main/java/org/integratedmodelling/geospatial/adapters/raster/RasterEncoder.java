@@ -104,12 +104,24 @@ public enum RasterEncoder {
 
   /** One target partition accumulates chronologically ordered assets; missing values never cover valid samples. */
   public static final class Mosaic {
+    public enum Aggregation { SUBSTITUTE, SUM, AVG, MOST_POPULAR_VALUE }
+
     private final Geometry geometry;
     private final int width, height;
     private final double[] values;
+    private final Aggregation aggregation;
+    private final int[] counts;
+    private final java.util.Map<Integer, java.util.Map<Double, Integer>> histograms = new java.util.HashMap<>();
+    private final int histogramLimit = Integer.getInteger("klab.stac.maxHistogramEntries", 1_000_000);
+    private int histogramEntries;
 
     public Mosaic(Geometry geometry) {
+      this(geometry, Aggregation.SUBSTITUTE);
+    }
+
+    public Mosaic(Geometry geometry, Aggregation aggregation) {
       this.geometry = geometry;
+      this.aggregation = aggregation;
       var shape = geometry.dimension(Geometry.Dimension.Type.SPACE).getShape();
       width = Math.toIntExact(shape.get(0));
       height = Math.toIntExact(shape.get(1));
@@ -118,6 +130,8 @@ public enum RasterEncoder {
         throw new IllegalArgumentException("STAC mosaic exceeds the target partition cell budget");
       values = new double[Math.toIntExact(cells)];
       Arrays.fill(values, Double.NaN);
+      counts = aggregation == Aggregation.AVG || aggregation == Aggregation.MOST_POPULAR_VALUE
+          ? new int[values.length] : null;
     }
 
     public void add(GridCoverage source, Resource resource, Parameters<String> overrides,
@@ -127,10 +141,50 @@ public enum RasterEncoder {
         for (int y = 0; y < height; y++) {
           for (int x = 0; x < width; x++) {
             double sample = samples.value(x, y);
-            if (!Double.isNaN(sample)) values[y * width + x] = sample;
+            if (!Double.isNaN(sample)) accumulate(y * width + x, sample);
           }
         }
       }
+    }
+
+    private void accumulate(int cell, double sample) {
+      switch (aggregation) {
+        case SUBSTITUTE -> values[cell] = sample;
+        case SUM -> values[cell] = Double.isNaN(values[cell]) ? sample : values[cell] + sample;
+        case AVG -> {
+          int count = ++counts[cell];
+          values[cell] = count == 1 ? sample : values[cell] * ((count - 1.0) / count) + sample / count;
+        }
+        case MOST_POPULAR_VALUE -> mode(cell, sample == 0 ? 0 : sample);
+      }
+    }
+
+    private void mode(int cell, double sample) {
+      var histogram = histograms.get(cell);
+      if (histogram == null) {
+        if (counts[cell] == 0 || values[cell] == sample) {
+          values[cell] = sample;
+          counts[cell]++;
+          return;
+        }
+        reserveHistogramEntries(2);
+        histogram = new java.util.HashMap<>();
+        histogram.put(values[cell], counts[cell]);
+        histogram.put(sample, 0);
+        histograms.put(cell, histogram);
+      } else if (!histogram.containsKey(sample)) {
+        reserveHistogramEntries(1);
+      }
+      int count = histogram.merge(sample, 1, Integer::sum);
+      // Items arrive in deterministic chronological order, so the latest occurrence breaks ties.
+      if (count >= histogram.get(values[cell])) values[cell] = sample;
+    }
+
+    private void reserveHistogramEntries(int entries) {
+      if (entries > histogramLimit - histogramEntries) {
+        throw new IllegalArgumentException("STAC mode exceeds the histogram budget; use a smaller grid or time window");
+      }
+      histogramEntries += entries;
     }
 
     public void write(Resource resource, Parameters<String> overrides, Storage.DoubleScanner output) {

@@ -13,6 +13,7 @@ import org.integratedmodelling.klab.api.knowledge.Observable;
 import org.integratedmodelling.klab.api.knowledge.Resource;
 import org.integratedmodelling.klab.api.knowledge.observation.scale.Scale;
 import org.integratedmodelling.klab.api.scope.ContextScope;
+import org.integratedmodelling.klab.api.scope.Scope;
 import org.integratedmodelling.klab.api.services.resources.adapters.*;
 import org.integratedmodelling.klab.api.services.runtime.Notification;
 import org.w3c.dom.Element;
@@ -20,22 +21,24 @@ import org.w3c.dom.Element;
 @ResourceAdapter(name = "wfs", type = Artifact.Type.OBJECT, version = Version.CURRENT, embeddable = true,
     parameters = {
       @Parameter(name = "serviceUrl", type = Artifact.Type.URL, description = "WFS endpoint"),
+      @Parameter(name = "credentialId", type = Artifact.Type.TEXT, optional = true, description = "WFS credential set ID or name"),
       @Parameter(name = "typeName", type = Artifact.Type.TEXT, description = "Qualified feature type name"),
       @Parameter(name = "wfsVersion", type = Artifact.Type.TEXT, optional = true, description = "Requested WFS version"),
       @Parameter(name = "outputFormat", type = Artifact.Type.TEXT, optional = true, description = "Advertised GeoJSON or GML media type"),
       @Parameter(name = "pageSize", type = Artifact.Type.NUMBER, optional = true, description = "Maximum features per WFS page")
     })
 public class WFSAdapter {
-  record Catalog(URI url, String version, String format, String crs) {}
+  record Catalog(URI url, String version, String format, String crs, AdapterCredentials.HttpAccess access) {}
 
-  static Catalog discover(Resource resource) throws Exception {
+  static Catalog discover(Resource resource, Scope scope) throws Exception {
     var params = resource.getParameters();
     URI url = URI.create(params.get("serviceUrl", params.get("wfsUrl", "")));
+    var access = AdapterCredentials.http(url, scope, StacAssetSelection.nonblank(params.get("credentialId", String.class)));
     var options = new LinkedHashMap<String,String>();
     options.put("service", "WFS"); options.put("request", "GetCapabilities");
     if (params.containsKey("wfsVersion")) options.put("version", params.get("wfsVersion", String.class));
     else options.put("acceptversions", "2.0.0,1.1.0,1.0.0");
-    try (var input = CatalogueHttp.open(CatalogueHttp.query(url, options), null)) {
+    try (var input = CatalogueHttp.openAuthorized(CatalogueHttp.query(url, options), null, access)) {
       var document = CatalogueHttp.xml(input);
       if (!"WFS_Capabilities".equals(document.getLocalName())) throw new IOException("Expected WFS capabilities");
       var version = document.getAttribute("version");
@@ -83,7 +86,7 @@ public class WFSAdapter {
       String crs = supportedCrs.stream().filter(s -> s.toUpperCase(Locale.ROOT).endsWith("CRS84")).findFirst()
           .orElseGet(() -> supportedCrs.stream().filter(s -> s.endsWith(":4326") || s.endsWith("/4326")).findFirst()
               .orElse(supportedCrs.isEmpty() ? (version.startsWith("1.0") ? "EPSG:4326" : "CRS:84") : null));
-      return new Catalog(url, version, format, crs);
+      return new Catalog(url, version, format, crs, access);
     }
   }
 
@@ -100,15 +103,17 @@ public class WFSAdapter {
   }
 
   @ResourceAdapter.Validator(phase = ResourceAdapter.Validator.LifecyclePhase.LocalImport)
-  public Notification validate(Resource resource) {
-    try { discover(resource); return Notification.info("WFS feature type available", Notification.Outcome.Success); }
+  public Notification validate(Resource resource, Scope scope) {
+    try { discover(resource, scope); return Notification.info("WFS feature type available", Notification.Outcome.Success); }
     catch (Exception failure) { return Notification.error(failure.getMessage()); }
   }
+
+  public Notification validate(Resource resource) { return validate(resource, null); }
 
   @ResourceAdapter.Encoder
   public void encode(Resource resource, Data.Builder output, Geometry geometry, Observable observable, ContextScope scope)
       throws Exception {
-    var service = discover(resource);
+    var service = discover(resource, scope);
     var writer = new FeatureWriter(output, observable, geometry, scope, resource.getUrn());
     String type = resource.getParameters().get("typeName", String.class);
     int size = resource.getParameters().get("pageSize", 1000);
@@ -140,7 +145,7 @@ public class WFSAdapter {
     long offset = 0;
     while (next != null) {
       if (!visited.add(next) || visited.size() > 10000) throw new IOException("WFS pagination did not terminate");
-      var page = CatalogueHttp.json(next, null);
+      var page = CatalogueHttp.jsonAuthorized(next, null, service.access());
       var entries = FeatureWriter.features(page);
       int count = 0;
       for (var feature : entries) { writer.write(feature, type); count++; }
@@ -161,7 +166,11 @@ public class WFSAdapter {
       throws Exception {
     var capabilities = CatalogueHttp.query(service.url(), Map.of("service", "WFS", "request", "GetCapabilities",
         "version", service.version())).toURL();
-    var factory = new org.geotools.data.wfs.WFSDataStoreFactory();
+    var factory = new org.geotools.data.wfs.WFSDataStoreFactory() {
+      @Override public org.geotools.http.HTTPClient getHttpClient(Map<String, ?> parameters) throws IOException {
+        return service.access() == null ? super.getHttpClient(parameters) : new WfsHttpClient(service.access());
+      }
+    };
     var parameters = new HashMap<String,java.io.Serializable>();
     parameters.put(org.geotools.data.wfs.WFSDataStoreFactory.URL.key, capabilities);
     parameters.put(org.geotools.data.wfs.WFSDataStoreFactory.TIMEOUT.key, 15000);
