@@ -1,6 +1,7 @@
 package org.integratedmodelling.geospatial.adapters;
 
 import java.io.*;
+import org.integratedmodelling.common.knowledge.ResourceTime;
 import java.net.*;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
@@ -30,6 +31,8 @@ import org.integratedmodelling.klab.api.utils.Utils;
       @Parameter(name = "catalogUrl", type = Artifact.Type.URL, optional = true, description = "Catalogue URL when using collectionId"),
       @Parameter(name = "collectionId", type = Artifact.Type.TEXT, optional = true, description = "Collection ID within catalogUrl"),
       @Parameter(name = "asset", type = Artifact.Type.TEXT, optional = true, description = "Asset ID or band name; omit for item footprints"),
+      @Parameter(name = "sampleDuration", type = Artifact.Type.TEXT, optional = true,
+          description = "Declared validity of instantaneous products, e.g. P1D for daily composites"),
       @Parameter(name = "assetSource", type = Artifact.Type.TEXT, optional = true, description = "Select collection or item assets explicitly"),
       @Parameter(name = "jsonSelector", type = Artifact.Type.TEXT, optional = true, description = "Dotted path into asset metadata"),
       @Parameter(name = "jsonValue", type = Artifact.Type.TEXT, optional = true, description = "Value matched by jsonSelector"),
@@ -88,6 +91,16 @@ public class StacAdapter {
     return CogAdapter.source(resource, "cog");
   }
 
+  @ResourceAdapter.Contextualizer(availability = true)
+  public Resource contextualize(Resource resource, Geometry geometry, Scope scope) throws Exception {
+    var selection = StacAssetSelection.from(resource);
+    if (selection.footprints() || "collection".equals(selection.source())
+        || directCog(resource, selection) != null || resource.getGeometry() == null
+        || resource.getGeometry().dimension(Geometry.Dimension.Type.TIME) == null
+        || geometry == null || geometry.dimension(Geometry.Dimension.Type.TIME) == null) return resource;
+    return StacTime.select(resource, geometry, scope, selection);
+  }
+
   @ResourceAdapter.Encoder
   public void encode(Resource resource, Urn urn, Data.Builder objects, @KlabFunction.Output Storage.DoubleScanner numbers,
       Geometry geometry, Observable observable, ContextScope scope) throws Exception {
@@ -102,7 +115,9 @@ public class StacAdapter {
     if (collectionAsset == null && "collection".equals(selection.source())) {
       throw new IOException("STAC collection asset was not found");
     }
-    var items = collectionAsset == null ? catalogue.items() : List.<StacCatalog.Item>of();
+    var token = resource.getMetadata().get(ResourceTime.BINDING, String.class);
+    var items = collectionAsset != null ? List.<StacCatalog.Item>of()
+        : token == null ? catalogue.items() : StacTime.bound(catalogue, resource, selection, scope, token);
     if (numbers == null) {
       var writer = new FeatureWriter(objects, observable, geometry, scope, resource.getUrn());
       if (collectionAsset != null) writeFeatures(writer, collectionAsset, "collection", catalogue.access);

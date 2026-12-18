@@ -72,8 +72,53 @@ final class StacCatalog {
 
   private final Page landing;
   private final JsonNode document;
-  private final Envelope bounds;
-  private final Instant start, end;
+  private Envelope bounds;
+
+  // A restored scanner may cover only one shard of the original selection.
+  String selectionBounds() {
+    if (bounds == null) return "all";
+    var bytes = java.nio.ByteBuffer.allocate(32).putDouble(bounds.getMinX()).putDouble(bounds.getMaxX())
+        .putDouble(bounds.getMinY()).putDouble(bounds.getMaxY()).array();
+    return HexFormat.of().formatHex(bytes);
+  }
+
+  void restoreBounds(String encoded) throws IOException {
+    if ("all".equals(encoded)) {
+      bounds = null;
+      return;
+    }
+    var bytes = java.nio.ByteBuffer.wrap(HexFormat.of().parseHex(encoded));
+    var requested = new Envelope(bytes.getDouble(), bytes.getDouble(), bytes.getDouble(), bytes.getDouble());
+    if (!Double.isFinite(requested.getWidth()) || !Double.isFinite(requested.getHeight())
+        || bounds != null && !requested.covers(bounds)) throw new IOException("Invalid STAC selection extent");
+    bounds = requested;
+  }
+  private Instant start;
+  private final Instant end;
+
+  void includePredecessors(long earliest) {
+    if (start != null && earliest < start.toEpochMilli()) start = Instant.ofEpochMilli(earliest);
+  }
+
+  boolean covers(List<Item> items) throws IOException {
+    if (bounds == null) return true;
+    var factory = new org.locationtech.jts.geom.GeometryFactory();
+    var target = factory.toGeometry(bounds);
+    var parts = new ArrayList<org.locationtech.jts.geom.Geometry>();
+    for (var item : items) {
+      var shape = FeatureWriter.shape(item.json());
+      if (shape == null) {
+        var box = item.json().path("bbox");
+        if (box.size() != 4 && box.size() != 6) continue;
+        int n = box.size() / 2;
+        shape = factory.toGeometry(new Envelope(box.get(0).asDouble(), box.get(n).asDouble(),
+            box.get(1).asDouble(), box.get(n + 1).asDouble()));
+      }
+      if (shape.covers(target)) return true;
+      parts.add(shape);
+    }
+    return !parts.isEmpty() && org.locationtech.jts.operation.union.UnaryUnionOp.union(parts).covers(target);
+  }
   final StacAccess access;
 
   StacCatalog(String url, Geometry geometry) throws Exception {
@@ -248,6 +293,15 @@ final class StacCatalog {
     if (sampled) builder.withMetadata("stac.inventorySampleLimit", 32);
     if (classification != null && classification.metadata() != null) {
       builder.withMetadata(StacClassification.METADATA, classification.metadata());
+    }
+    var interval = document.path("extent").path("temporal").path("interval").path(0);
+    if (type == Artifact.Type.NUMBER && !"collection".equals(source)
+        && interval.size() == 2 && interval.get(0).isTextual()) {
+      long from = Instant.parse(interval.get(0).asText()).toEpochMilli();
+      Long to = interval.get(1).isTextual() ? Instant.parse(interval.get(1).asText()).toEpochMilli() : null;
+      if (to == null || to > from)
+        extent = Geometry.create("t1{ttype=physical,tstart=" + from
+            + (to == null ? "" : ",tend=" + to) + "}" + extent.encode());
     }
     return builder.withGeometry(extent).build();
   }
