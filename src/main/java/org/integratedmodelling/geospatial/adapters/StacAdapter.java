@@ -38,6 +38,8 @@ import org.integratedmodelling.klab.api.utils.Utils;
       @Parameter(name = "jsonValue", type = Artifact.Type.TEXT, optional = true, description = "Value matched by jsonSelector"),
       @Parameter(name = "cog", type = Artifact.Type.URL, optional = true, description = "Legacy direct COG URL"),
       @Parameter(name = "band", type = Artifact.Type.NUMBER, optional = true, urnParameter = true, description = "Zero-based raster band"),
+      @Parameter(name = "classValue", type = Artifact.Type.NUMBER, optional = true,
+          description = "Keep this raster class code and mark other cells as NoData"),
       @Parameter(name = "bandmixer", type = Artifact.Type.TEXT, optional = true, urnParameter = true, description = "Raster band reduction"),
       @Parameter(name = "nodata", type = Artifact.Type.NUMBER, optional = true, urnParameter = true, description = "Override source NoData"),
       @Parameter(name = "aggregation", type = Artifact.Type.TEXT, optional = true, urnParameter = true,
@@ -66,11 +68,19 @@ public class StacAdapter {
   public Notification validate(Resource resource, Scope scope) {
     try {
       var selection = StacAssetSelection.from(resource);
+      Long classValue = classValue(resource);
       URI cog = directCog(resource, selection);
+      if (classValue != null && cog != null) {
+        throw new IllegalArgumentException("classValue requires a STAC raster asset");
+      }
       if (cog != null) CogAdapter.validate(cog, resource, scope);
       else {
-        aggregation(resource, null);
-        StacCatalog.open(resource, null, scope).type(selection);
+        var method = aggregation(resource, null);
+        var type = StacCatalog.open(resource, null, scope).type(selection);
+        if (classValue != null) {
+          if (type != Artifact.Type.NUMBER) throw new IllegalArgumentException("classValue requires a STAC raster asset");
+          classifiedRasterOptions(RasterEncoder.parameters(resource, Parameters.create()), method);
+        }
       }
       return Notification.info("STAC collection available", Notification.Outcome.Success);
     } catch (Exception error) { return Notification.error(error.getMessage()); }
@@ -105,7 +115,11 @@ public class StacAdapter {
   public void encode(Resource resource, Urn urn, Data.Builder objects, @KlabFunction.Output Storage.DoubleScanner numbers,
       Geometry geometry, Observable observable, ContextScope scope) throws Exception {
     var selection = StacAssetSelection.from(resource);
+    Long classValue = classValue(resource);
     URI cog = directCog(resource, selection);
+    if (classValue != null && (cog != null || selection.footprints() || numbers == null)) {
+      throw new IllegalArgumentException("classValue requires a STAC raster asset and numeric output");
+    }
     if (cog != null) {
       CogAdapter.encode(cog, resource, urn, numbers, geometry, scope);
       return;
@@ -148,25 +162,42 @@ public class StacAdapter {
       int band = selectedBand(asset, options);
       StacClassification.merge(labels, catalogue.classification(asset, collectionAsset == null).band(band));
     }
-    if (!labels.isEmpty()) {
-      if (method == RasterEncoder.Mosaic.Aggregation.AVG || method == RasterEncoder.Mosaic.Aggregation.SUM
-          || options.containsKey("bandmixer")) throw new IllegalArgumentException("Classified STAC rasters require substitute or mode without band mixing");
-      if (StacAssetSelection.nonblank(options.get("transform", String.class)) != null) {
-        throw new IllegalArgumentException("Classified STAC rasters cannot transform source codes");
-      }
-      String interpolation = options.get("interpolation", String.class);
-      if (interpolation != null && !Set.of("nearest", "nearest-neighbor", "nearest_neighbor")
-          .contains(interpolation.trim().toLowerCase(Locale.ROOT))) {
-        throw new IllegalArgumentException("Classified STAC rasters require nearest-neighbor interpolation");
-      }
+    if (classValue != null || !labels.isEmpty()) {
+      classifiedRasterOptions(options, method);
       overrides.put("interpolation", "nearest");
     }
+    if (classValue != null) labels.keySet().retainAll(Set.of(classValue.toString()));
     var mosaic = new RasterEncoder.Mosaic(geometry, method);
     for (var asset : assets) addRaster(mosaic, asset, resource, geometry, overrides, options, catalogue.access);
     if (objects != null && !labels.isEmpty()) {
       objects.metadata(StacClassification.METADATA, FeatureWriter.JSON.valueToTree(labels).toString());
     }
-    mosaic.write(resource, overrides, numbers);
+    if (classValue == null) mosaic.write(resource, overrides, numbers);
+    else mosaic.write(resource, overrides, numbers, value -> value == classValue ? value : Double.NaN);
+  }
+
+  private static Long classValue(Resource resource) {
+    var value = resource.getParameters().get("classValue", Double.class);
+    if (value == null) return null;
+    if (!Double.isFinite(value) || value != Math.rint(value) || Math.abs(value) > 9007199254740991L) {
+      throw new IllegalArgumentException("classValue must be an exactly representable integer");
+    }
+    return value.longValue();
+  }
+
+  private static void classifiedRasterOptions(Parameters<String> options, RasterEncoder.Mosaic.Aggregation method) {
+    if (method == RasterEncoder.Mosaic.Aggregation.AVG || method == RasterEncoder.Mosaic.Aggregation.SUM
+        || options.containsKey("bandmixer")) {
+      throw new IllegalArgumentException("Classified STAC rasters require substitute or mode without band mixing");
+    }
+    if (StacAssetSelection.nonblank(options.get("transform", String.class)) != null) {
+      throw new IllegalArgumentException("Classified STAC rasters cannot transform source codes");
+    }
+    String interpolation = options.get("interpolation", String.class);
+    if (interpolation != null && !Set.of("nearest", "nearest-neighbor", "nearest_neighbor")
+        .contains(interpolation.trim().toLowerCase(Locale.ROOT))) {
+      throw new IllegalArgumentException("Classified STAC rasters require nearest-neighbor interpolation");
+    }
   }
 
   private static RasterEncoder.Mosaic.Aggregation aggregation(Resource resource, Urn urn) {

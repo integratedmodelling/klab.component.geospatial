@@ -175,6 +175,30 @@ class StacParityTest {
       var legend = FeatureWriter.JSON.readTree(data.metadata().get(StacClassification.METADATA, String.class));
       assertEquals("Forest", legend.path("2").asText());
       assertEquals("Water", legend.path("7").asText());
+
+      for (var entry : Map.of(2, new double[]{2, Double.NaN, Double.NaN, Double.NaN},
+          7, new double[]{Double.NaN, 7, Double.NaN, Double.NaN}).entrySet()) {
+        resource.getParameters().put("classValue", entry.getKey());
+        var selectedBuilder = new SerializingDataBuilder("selected", observable, null, grid, null);
+        var selectedWire = NumericResourceBuffer.create(grid, Data.FillCurve.D2_XY, Storage.DoubleScanner.class);
+        assertTrue(adapter.encode(resource, grid, null, selectedBuilder, selectedWire, null, observable,
+            baseUrn, Parameters.create(), scope));
+        var selectedData = (BaseDataImpl) selectedBuilder.build(selectedWire::finish);
+        assertArrayEquals(entry.getValue(),
+            selectedData.asInstance().getDoubleData().stream().mapToDouble(Double::doubleValue).toArray());
+        var selectedLegend = FeatureWriter.JSON.readTree(
+            selectedData.metadata().get(StacClassification.METADATA, String.class));
+        assertEquals(1, selectedLegend.size());
+        assertTrue(selectedLegend.has(entry.getKey().toString()));
+      }
+
+      resource.getParameters().putAll(Map.of("classValue", 2, "aggregation", "substitute"));
+      var latestBuilder = new SerializingDataBuilder("latest", observable, null, grid, null);
+      var latestWire = NumericResourceBuffer.create(grid, Data.FillCurve.D2_XY, Storage.DoubleScanner.class);
+      assertTrue(adapter.encode(resource, grid, null, latestBuilder, latestWire, null, observable,
+          baseUrn, Parameters.create(), scope));
+      var latestData = (BaseDataImpl) latestBuilder.build(latestWire::finish);
+      assertTrue(latestData.asInstance().getDoubleData().stream().allMatch(value -> Double.isNaN(value)));
     } finally {
       server.stop(0);
       registry.closeOwnedBootstrap();

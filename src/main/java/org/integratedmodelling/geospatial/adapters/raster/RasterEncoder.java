@@ -188,11 +188,17 @@ public enum RasterEncoder {
     }
 
     public void write(Resource resource, Parameters<String> overrides, Storage.DoubleScanner output) {
+      write(resource, overrides, output, java.util.function.DoubleUnaryOperator.identity());
+    }
+
+    public void write(Resource resource, Parameters<String> overrides, Storage.DoubleScanner output,
+        java.util.function.DoubleUnaryOperator select) {
       var transform = transformation(parameters(resource, overrides));
       var xy = new long[2];
       while (output.hasNext()) {
         output.spatialCoordinates(xy);
-        output.add(apply(transform, values[Math.toIntExact(xy[1] * width + xy[0])]));
+        var value = values[Math.toIntExact(xy[1] * width + xy[0])];
+        output.add(apply(transform, select.applyAsDouble(value)));
       }
     }
   }
